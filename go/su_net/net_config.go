@@ -29,6 +29,8 @@ func DefaultTcpNetConfig() TcpNetConfig {
 
 // WSNetConfig 定义 WebSocket client/server 的网络超时配置。
 type WSNetConfig struct {
+	MaxMessageSize int64 // 整条 WS 消息的字节上限，可包含多个业务包；非正值使用默认上限。
+
 	// WriteTimeout controls per-message write deadlines. A zero or negative
 	// value disables SetWriteDeadline on the hot path.
 	WriteTimeout time.Duration
@@ -36,7 +38,7 @@ type WSNetConfig struct {
 
 // DefaultWSNetConfig 返回 WebSocket 网络默认配置。
 func DefaultWSNetConfig() WSNetConfig {
-	return WSNetConfig{WriteTimeout: DEFAULT_WRITE_TIMEOUT}
+	return WSNetConfig{WriteTimeout: DEFAULT_WRITE_TIMEOUT, MaxMessageSize: 4 * int64(MaxPacketSize)}
 }
 
 // GNetTcpConfig 定义 gnet TCP client 的重连配置。

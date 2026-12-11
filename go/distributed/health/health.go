@@ -48,7 +48,7 @@ func (c *TCPHealthChecker) Check(ctx context.Context, instanceID, addr string, p
 	start := time.Now()
 
 	address := net.JoinHostPort(addr, strconv.Itoa(port))
-	conn, err := net.DialTimeout("tcp", address, c.timeout)
+	conn, err := (&net.Dialer{Timeout: c.timeout}).DialContext(ctx, "tcp", address)
 
 	result := &CheckResult{
 		InstanceID: instanceID,
@@ -126,9 +126,11 @@ type HealthCheckManager struct {
 	instances   map[string]*HealthStatus
 	mu          sync.RWMutex
 	checkPeriod time.Duration
-	ctx         context.Context
-	cancel      context.CancelFunc
+	ctx         context.Context    // 检查循环和过期清理循环共用的生命周期。
+	cancel      context.CancelFunc // 通知两个循环以及执行中的健康检查退出。
 	wg          sync.WaitGroup
+	lifecycle   sync.Mutex // 串行启动和停止，防止等待期间又新增后台协程。
+	stopped     bool       // Stop 后不允许重新启动。
 }
 
 type HealthStatus struct {
@@ -142,13 +144,10 @@ type HealthStatus struct {
 }
 
 func NewHealthCheckManager(checker HealthChecker, period time.Duration) *HealthCheckManager {
-	ctx, cancel := context.WithCancel(context.Background())
 	return &HealthCheckManager{
 		checker:     checker,
 		instances:   make(map[string]*HealthStatus),
 		checkPeriod: period,
-		ctx:         ctx,
-		cancel:      cancel,
 	}
 }
 
@@ -181,32 +180,51 @@ func (m *HealthCheckManager) GetHealth(instanceID string) (bool, time.Time, time
 	return false, time.Time{}, 0
 }
 
+// GetAllHealth 返回状态副本，避免调用方读取时后台正在修改同一对象。
 func (m *HealthCheckManager) GetAllHealth() map[string]*HealthStatus {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
 	result := make(map[string]*HealthStatus)
 	for k, v := range m.instances {
-		result[k] = v
+		snapshot := *v
+		result[k] = &snapshot
 	}
 	return result
 }
 
+// Start 让检查和清理共享一个上下文：调用方取消或 Stop 都会停止两者。
 func (m *HealthCheckManager) Start(ctx context.Context) error {
+	m.lifecycle.Lock()
+	defer m.lifecycle.Unlock()
+	if m.stopped || m.cancel != nil {
+		return errors.New("health manager already started or stopped")
+	}
+	if m.checkPeriod <= 0 {
+		return errors.New("check period must be positive")
+	}
+	m.ctx, m.cancel = context.WithCancel(ctx)
 	m.wg.Add(1)
 	go m.checkLoop()
 
 	m.wg.Add(1)
-	go m.cleanLoop(ctx)
+	go m.cleanLoop()
 
 	return nil
 }
 
+// Stop 取消后台检查并等它们返回；未启动或重复关闭也安全。
 func (m *HealthCheckManager) Stop() {
-	m.cancel()
+	m.lifecycle.Lock()
+	m.stopped = true
+	if m.cancel != nil {
+		m.cancel()
+	}
+	m.lifecycle.Unlock()
 	m.wg.Wait()
 }
 
+// checkLoop 启动时检查一次，之后按周期检查，收到停止信号后退出。
 func (m *HealthCheckManager) checkLoop() {
 	defer m.wg.Done()
 
@@ -225,7 +243,8 @@ func (m *HealthCheckManager) checkLoop() {
 	}
 }
 
-func (m *HealthCheckManager) cleanLoop(ctx context.Context) {
+// cleanLoop 定期标记过期实例，使用和检查循环相同的停止信号。
+func (m *HealthCheckManager) cleanLoop() {
 	defer m.wg.Done()
 
 	ticker := time.NewTicker(time.Minute)
@@ -233,7 +252,7 @@ func (m *HealthCheckManager) cleanLoop(ctx context.Context) {
 
 	for {
 		select {
-		case <-ctx.Done():
+		case <-m.ctx.Done():
 			return
 		case <-ticker.C:
 			m.cleanStaleEntries()

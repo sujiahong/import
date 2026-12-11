@@ -26,8 +26,11 @@ type WSServer struct {
 	connsMu      sync.Mutex         // 保护 conns。
 	nextConnID   uint64             // 递增连接 ID。
 	pool         *su_util.GoPool    // 业务包处理 worker 池。
+	closing      bool               // 由 connsMu 保护，停止后不再登记任何新连接。
+	readers      sync.WaitGroup     // 已登记但还没有退出的读协程。
 	closeOnce    sync.Once          // 保证 Close 只执行一次。
 	upgrader     websocket.Upgrader // HTTP 到 WebSocket 的升级器。
+	readLimit    int64              // 传给每条升级成功的连接，限制整条 WS 消息。
 	writeTimeout int64              // 写超时，存储为 time.Duration 的 int64。
 	dataHandler  *TcpNetHandler     // 业务数据包处理函数。
 }
@@ -53,6 +56,7 @@ func CreateWSServerWithConfig(addr string, cfg WSNetConfig) (*WSServer, error) {
 			CheckOrigin: func(r *http.Request) bool { return true },
 		},
 		writeTimeout: int64(cfg.WriteTimeout),
+		readLimit:    cfg.MaxMessageSize,
 		dataHandler:  newTcpNetHandler(),
 	}
 	mux := http.NewServeMux()
@@ -73,13 +77,14 @@ func (ws *WSServer) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		slog.Error("websocket upgrade failed", zap.Error(err))
 		return
 	}
-	wsConn := newWSConnWithWriteTimeout(conn, ws.WriteTimeout())
+	wsConn := newWSConnWithConfig(conn, WSNetConfig{WriteTimeout: ws.WriteTimeout(), MaxMessageSize: ws.readLimit})
 	key := atomic.AddUint64(&ws.nextConnID, 1)
-	ws.connsMu.Lock()
-	wsConn.SetWriteTimeout(ws.WriteTimeout())
-	ws.conns[key] = wsConn
-	ws.connsMu.Unlock()
+	if !ws.registerConn(key, wsConn) {
+		_ = wsConn.Close()
+		return
+	}
 	go func() {
+		defer ws.readers.Done()
 		defer func() {
 			ws.connsMu.Lock()
 			if ws.conns[key] == wsConn {
@@ -99,6 +104,20 @@ func (ws *WSServer) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	}()
 }
 
+// registerConn 在同一把锁下登记连接和读协程，保证关闭时不会漏等。
+func (ws *WSServer) registerConn(key uint64, conn *WSConn) bool {
+	ws.connsMu.Lock()
+	defer ws.connsMu.Unlock()
+	if ws.closing {
+		return false
+	}
+	conn.SetWriteTimeout(ws.WriteTimeout())
+
+	ws.conns[key] = conn
+	ws.readers.Add(1)
+	return true
+}
+
 // Close 关闭 HTTP server、所有 WebSocket 连接和 worker 池。
 func (ws *WSServer) Close() error {
 	if ws == nil {
@@ -106,6 +125,9 @@ func (ws *WSServer) Close() error {
 	}
 	var err error
 	ws.closeOnce.Do(func() {
+		ws.connsMu.Lock()
+		ws.closing = true
+		ws.connsMu.Unlock()
 		if ws.listener != nil {
 			ws.listener.Close()
 		}
@@ -126,6 +148,10 @@ func (ws *WSServer) Close() error {
 		for _, conn := range conns {
 			conn.Close()
 		}
+		if ws.pool != nil {
+			ws.pool.StopAccepting()
+		}
+		ws.readers.Wait()
 		if ws.pool != nil && !ws.pool.StopAndDrain(DEFAULT_CLOSE_TIMEOUT) {
 			slog.Warn("websocket server pool drain timeout")
 		}

@@ -30,15 +30,21 @@ type WSConn struct {
 
 // newWSConn 使用默认写超时创建 WebSocket 连接包装。
 func newWSConn(conn *websocket.Conn) *WSConn {
-	return newWSConnWithWriteTimeout(conn, DEFAULT_WRITE_TIMEOUT)
+	return newWSConnWithConfig(conn, DefaultWSNetConfig())
 }
 
-// newWSConnWithWriteTimeout 使用指定写超时创建 WebSocket 连接包装。
-func newWSConnWithWriteTimeout(conn *websocket.Conn, writeTimeout time.Duration) *WSConn {
+// newWSConnWithConfig 在首次读取前设置消息上限，不等到业务解包时才检查。
+func newWSConnWithConfig(conn *websocket.Conn, cfg WSNetConfig) *WSConn {
+	if cfg.MaxMessageSize <= 0 {
+		cfg.MaxMessageSize = DefaultWSNetConfig().MaxMessageSize
+	}
+	if conn != nil {
+		conn.SetReadLimit(cfg.MaxMessageSize)
+	}
 	return &WSConn{
 		conn:         conn,
 		recvData:     make([]byte, 0, 4096),
-		writeTimeout: int64(writeTimeout),
+		writeTimeout: int64(cfg.WriteTimeout),
 	}
 }
 

@@ -2,6 +2,7 @@ package su_mq
 
 import (
 	"context"
+	"errors"
 	"runtime"
 	"sync"
 	"time"
@@ -23,20 +24,21 @@ const (
 
 // RedisListConsumerConfig 定义 Redis list consumer 的连接、并发和处理器配置。
 type RedisListConsumerConfig struct {
-	RedisConfig      sredis.RedisConfig    // 底层 Redis client 配置。
-	ListKey          string                // BRPOP 消费的 Redis list key。
-	ReaderNum        int                   // 并发 BRPOP reader 数量。
-	WorkerNum        int                   // 消息处理 worker 数量。
-	QueueSize        int                   // reader 到 worker 的内存队列大小。
-	PopTimeout       time.Duration         // BRPOP 阻塞超时。
-	CloseTimeout     time.Duration         // Close 等待读/写 goroutine 的超时。
-	RetryInterval    time.Duration         // BRPOP 失败后的重试间隔。
-	BackpressureMode RedisBackpressureMode // worker 队列满时的背压策略。
-	LogMessages      bool                  // 是否记录每条消息日志。
-	RetryPolicy      RetryPolicy           // 业务 handler 失败后的重试策略。
-	DeadLetter       DeadLetter            // 最终失败后的死信发布器。
-	Idempotency      Idempotency           // 消息幂等检查和标记器。
-	Metrics          MQMetrics             // 消费指标回调。
+	RedisConfig      sredis.RedisConfig            // 底层 Redis client 配置。
+	ListKey          string                        // BRPOP 消费的 Redis list key。
+	ReaderNum        int                           // 并发 BRPOP reader 数量。
+	WorkerNum        int                           // 消息处理 worker 数量。
+	QueueSize        int                           // reader 到 worker 的内存队列大小。
+	PopTimeout       time.Duration                 // BRPOP 阻塞超时。
+	CloseTimeout     time.Duration                 // Close 等待读/写 goroutine 的超时。
+	RetryInterval    time.Duration                 // BRPOP 失败后的重试间隔。
+	BackpressureMode RedisBackpressureMode         // worker 队列满时的背压策略。
+	LogMessages      bool                          // 是否记录每条消息日志。
+	RetryPolicy      RetryPolicy                   // 业务 handler 失败后的重试策略。
+	DeadLetter       DeadLetter                    // 最终失败后的死信发布器。
+	Idempotency      Idempotency                   // 消息幂等检查和标记器。
+	MessageID        func(RedisListMessage) string // 从消息提取业务唯一编号；不设置或返回空串表示不去重。
+	Metrics          MQMetrics                     // 消费指标回调。
 }
 
 // RedisListMessage 表示从 Redis list 弹出的一条消息。
@@ -61,15 +63,14 @@ type RedisListConsumer struct {
 	handler   RedisListHandler        // 业务消息处理函数。
 	processor *Processor              // 通用消息处理器。
 
-	ctx    context.Context       // consumer 生命周期上下文。
-	cancel context.CancelFunc    // 取消 consumer 生命周期上下文。
-	jobs   chan RedisListMessage // reader 到 worker 的消息队列。
+	stopReading chan struct{}         // 只通知 reader 不要再取下一条，不影响已取出的消息。
+	ctx         context.Context       // 传给 handler；正常排空前保持有效，超时后才取消未完成的处理。
+	cancel      context.CancelFunc    // 通知正在处理消息的 worker 停止。
+	jobs        chan RedisListMessage // reader 到 worker 的消息队列。
 
-	mu         sync.Mutex   // 保护 started/closed 状态。
-	started    bool         // 是否已启动。
-	closed     bool         // 是否已关闭。
-	jobMu      sync.RWMutex // 保护 jobs channel 关闭状态。
-	jobsClosed bool         // jobs channel 是否已关闭。
+	mu      sync.Mutex // 保护 started/closed 状态。
+	started bool       // 是否已启动。
+	closed  bool       // 是否已关闭。
 
 	readerWg  sync.WaitGroup // 等待 reader goroutine 退出。
 	workerWg  sync.WaitGroup // 等待 worker goroutine 退出。
@@ -107,12 +108,13 @@ func NewRedisListConsumerWithClient(cfg RedisListConsumerConfig, client redisDoC
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &RedisListConsumer{
-		cfg:       cfg,
-		client:    client,
-		handler:   handler,
-		processor: NewProcessor(processorOptionsFromRedisConfig(cfg)),
-		ctx:       ctx,
-		cancel:    cancel,
+		cfg:         cfg,
+		client:      client,
+		handler:     handler,
+		processor:   NewProcessor(processorOptionsFromRedisConfig(cfg)),
+		ctx:         ctx,
+		stopReading: make(chan struct{}),
+		cancel:      cancel,
 	}, nil
 }
 
@@ -132,7 +134,7 @@ func (rc *RedisListConsumer) Start() error {
 	}
 	rc.started = true
 	rc.jobs = make(chan RedisListMessage, rc.cfg.QueueSize)
-	rc.mu.Unlock()
+	defer rc.mu.Unlock()
 
 	for i := 0; i < rc.cfg.WorkerNum; i++ {
 		rc.workerWg.Add(1)
@@ -155,16 +157,31 @@ func (rc *RedisListConsumer) Close() error {
 		rc.closed = true
 		started := rc.started
 		rc.mu.Unlock()
+		if rc.stopReading != nil {
+			close(rc.stopReading)
+		}
+		if started {
+			drained := make(chan struct{}) // reader 已退出且已入队的任务都处理完时关闭。
+			go func() {
+				// 只有 reader 能向 jobs 发送；等它们全部退出后才能关队列。
+				rc.readerWg.Wait()
+				close(rc.jobs)
+				rc.workerWg.Wait()
+				close(drained)
+			}()
+			timer := time.NewTimer(rc.cfg.CloseTimeout)
+			select {
+			case <-drained:
+			case <-timer.C:
+				rc.closeErr = context.DeadlineExceeded
+			}
+			timer.Stop()
+		}
 		if rc.cancel != nil {
 			rc.cancel()
 		}
-		if started {
-			rc.waitReaders()
-			rc.closeJobs()
-			rc.waitWorkers()
-		}
 		if rc.client != nil {
-			rc.closeErr = rc.client.Close()
+			rc.closeErr = errors.Join(rc.closeErr, rc.client.Close())
 		}
 	})
 	return rc.closeErr
@@ -179,14 +196,14 @@ func (rc *RedisListConsumer) readLoop(index int) {
 	}
 	for {
 		select {
-		case <-rc.ctx.Done():
+		case <-rc.stopReading:
 			return
 		default:
 		}
 		reply, err := rc.client.Do("BRPOP", rc.cfg.ListKey, timeoutSeconds)
 		if err != nil {
 			select {
-			case <-rc.ctx.Done():
+			case <-rc.stopReading:
 				return
 			case <-time.After(rc.cfg.RetryInterval):
 			}
@@ -196,15 +213,11 @@ func (rc *RedisListConsumer) readLoop(index int) {
 		if reply == nil {
 			continue
 		}
+		// BRPOP 已把消息从 Redis 删除；正常停机也要把这条交给 worker。
 		msg, err := parseRedisListMessage(reply)
 		if err != nil {
 			slog.Error("redis list parse message failed", zap.Error(err), zap.Int("reader", index), zap.String("list", rc.cfg.ListKey))
 			continue
-		}
-		select {
-		case <-rc.ctx.Done():
-			return
-		default:
 		}
 		if rc.cfg.LogMessages {
 			slog.Info("redis list message", zap.String("list", msg.ListKey), zap.Int("bytes", len(msg.Value)))
@@ -223,6 +236,9 @@ func (rc *RedisListConsumer) runWorker(index int) {
 			Value:  append([]byte(nil), msg.Value...),
 			Raw:    msg,
 		}
+		if rc.cfg.MessageID != nil {
+			mqMsg.ID = rc.cfg.MessageID(msg)
+		}
 		err := rc.processor.Process(rc.ctx, mqMsg, func(ctx context.Context, message Message) error {
 			return rc.handler(ctx, msg)
 		})
@@ -234,11 +250,6 @@ func (rc *RedisListConsumer) runWorker(index int) {
 
 // dispatch 按背压策略把消息投递到 worker 队列。
 func (rc *RedisListConsumer) dispatch(msg RedisListMessage) {
-	rc.jobMu.RLock()
-	defer rc.jobMu.RUnlock()
-	if rc.jobsClosed {
-		return
-	}
 	if rc.cfg.BackpressureMode == RedisBackpressureDrop {
 		select {
 		case rc.jobs <- msg:
@@ -250,45 +261,6 @@ func (rc *RedisListConsumer) dispatch(msg RedisListMessage) {
 	select {
 	case <-rc.ctx.Done():
 	case rc.jobs <- msg:
-	}
-}
-
-// closeJobs 只关闭一次 worker 任务队列。
-func (rc *RedisListConsumer) closeJobs() {
-	rc.jobMu.Lock()
-	defer rc.jobMu.Unlock()
-	if rc.jobsClosed {
-		return
-	}
-	close(rc.jobs)
-	rc.jobsClosed = true
-}
-
-// waitReaders 等待读取 goroutine 退出，超过 CloseTimeout 后记录告警。
-func (rc *RedisListConsumer) waitReaders() {
-	done := make(chan struct{})
-	go func() {
-		rc.readerWg.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(rc.cfg.CloseTimeout):
-		slog.Warn("redis list wait readers timeout")
-	}
-}
-
-// waitWorkers 等待 worker goroutine 退出，超过 CloseTimeout 后记录告警。
-func (rc *RedisListConsumer) waitWorkers() {
-	done := make(chan struct{})
-	go func() {
-		rc.workerWg.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(rc.cfg.CloseTimeout):
-		slog.Warn("redis list wait workers timeout")
 	}
 }
 

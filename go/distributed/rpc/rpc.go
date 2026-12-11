@@ -3,10 +3,12 @@ package rpc
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"net"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -55,6 +57,7 @@ type RPCServer struct {
 	addr     string
 	listener net.Listener
 	codec    Codec
+	conns    map[net.Conn]struct{} // 记录活连接，Stop 可以打断阻塞的读取和响应写入。
 	handlers map[string]HandlerFunc
 	mu       sync.RWMutex
 	ctx      context.Context
@@ -73,6 +76,7 @@ func NewRPCServer(addr string) *RPCServer {
 		addr:     addr,
 		codec:    &JSONCodec{},
 		handlers: make(map[string]HandlerFunc),
+		conns:    make(map[net.Conn]struct{}),
 		ctx:      ctx,
 		cancel:   cancel,
 	}
@@ -92,10 +96,20 @@ func (s *RPCServer) Register(name string, handler interface{}) {
 	}
 }
 
+// handleConnection 读取一条连接上的请求；解码失败即结束，不重复读取已失效的数据流。
 func (s *RPCServer) handleConnection(conn net.Conn) {
-	defer conn.Close()
+	defer s.wg.Done()
+	defer func() { conn.Close(); s.mu.Lock(); delete(s.conns, conn); s.mu.Unlock() }()
 	decoder := json.NewDecoder(conn)
 	encoder := json.NewEncoder(conn)
+	var writeMu sync.Mutex // 同一连接的请求可并发处理，但响应必须逐个编码写入。
+	respond := func(resp Response) {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		if err := encoder.Encode(resp); err != nil {
+			_ = conn.Close()
+		}
+	}
 
 	for {
 		select {
@@ -106,28 +120,26 @@ func (s *RPCServer) handleConnection(conn net.Conn) {
 
 		var req Request
 		if err := decoder.Decode(&req); err != nil {
-			if err == io.EOF {
-				return
-			}
-			continue
+			return
 		}
 
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
-			s.handleRequest(conn, req, encoder)
+			s.handleRequest(req, respond)
 		}()
 	}
 }
 
-func (s *RPCServer) handleRequest(conn net.Conn, req Request, encoder *json.Encoder) {
+// handleRequest 执行业务回调，respond 负责把同一连接的响应逐个写回。
+func (s *RPCServer) handleRequest(req Request, respond func(Response)) {
 	defer func() {
 		if r := recover(); r != nil {
 			resp := Response{
 				ID:    req.ID,
 				Error: fmt.Sprintf("internal server error: %v", r),
 			}
-			encoder.Encode(resp)
+			respond(resp)
 		}
 	}()
 
@@ -139,17 +151,21 @@ func (s *RPCServer) handleRequest(conn net.Conn, req Request, encoder *json.Enco
 
 	if !ok {
 		resp.Error = "method not found"
-		encoder.Encode(resp)
+		respond(resp)
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(s.ctx, req.Timeout)
-	defer cancel()
+	ctx := s.ctx
+	if req.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, req.Timeout)
+		defer cancel()
+	}
 
 	var args Args
 	if err := json.Unmarshal(req.Params, &args); err != nil {
 		resp.Error = err.Error()
-		encoder.Encode(resp)
+		respond(resp)
 		return
 	}
 
@@ -160,10 +176,16 @@ func (s *RPCServer) handleRequest(conn net.Conn, req Request, encoder *json.Enco
 		resp.Result, _ = json.Marshal(result)
 	}
 
-	encoder.Encode(resp)
+	respond(resp)
 }
 
+// Start 启动监听，只有成功登记的连接才能启动读协程。
 func (s *RPCServer) Start(addr string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ctx.Err() != nil || s.listener != nil {
+		return errors.New("rpc server already started or stopped")
+	}
 	if addr != "" {
 		s.addr = addr
 	}
@@ -185,6 +207,15 @@ func (s *RPCServer) Start(addr string) error {
 				}
 				continue
 			}
+			s.mu.Lock()
+			if s.ctx.Err() != nil {
+				s.mu.Unlock()
+				conn.Close()
+				return
+			}
+			s.conns[conn] = struct{}{}
+			s.wg.Add(1)
+			s.mu.Unlock()
 			go s.handleConnection(conn)
 		}
 	}()
@@ -192,16 +223,25 @@ func (s *RPCServer) Start(addr string) error {
 	return nil
 }
 
+// Stop 停止接收请求，关闭活连接以打断读写，最后等待处理中的请求退出。
 func (s *RPCServer) Stop() error {
+	s.mu.Lock()
 	s.cancel()
 	if s.listener != nil {
 		s.listener.Close()
 	}
+	for c := range s.conns {
+		_ = c.Close()
+	}
+	s.mu.Unlock()
 	s.wg.Wait()
 	return nil
 }
 
+// Addr 返回实际监听地址；启动前返回配置地址。
 func (s *RPCServer) Addr() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if s.listener != nil {
 		return s.listener.Addr().String()
 	}
@@ -209,38 +249,50 @@ func (s *RPCServer) Addr() string {
 }
 
 type RPCClient struct {
-	conn    net.Conn
-	codec   Codec
-	mu      sync.Mutex
-	pending map[string]chan *Response
-	timeout time.Duration
-	ctx     context.Context
-	cancel  context.CancelFunc
-	wg      sync.WaitGroup
+	conn        net.Conn
+	codec       Codec
+	mu          sync.Mutex
+	pending     map[string]chan *Response // 请求编号对应的响应通道。
+	writeSlot   chan struct{}             // 同一时间只有一个请求可以写连接、调整写超时。
+	stopOnce    sync.Once                 // 读失败和主动关闭共用一个停止流程。
+	terminalErr error                     // ctx 取消前记录的连接错误，所有等待者都能读到。
+	seq         uint64                    // 连接内递增的唯一请求编号。
+	timeout     time.Duration
+	ctx         context.Context
+	cancel      context.CancelFunc
+	wg          sync.WaitGroup
 }
 
+// NewRPCClient 建立连接；timeout 限制拨号和单次调用，不限制连接可以空闲多久。
 func NewRPCClient(addr string, timeout time.Duration) (*RPCClient, error) {
 	conn, err := net.DialTimeout("tcp", addr, timeout)
 	if err != nil {
 		return nil, err
 	}
 
+	return newRPCClientConn(conn, timeout), nil
+}
+
+// newRPCClientConn 接管已连接的 socket，只启动一个接收协程。
+func newRPCClientConn(conn net.Conn, timeout time.Duration) *RPCClient {
 	ctx, cancel := context.WithCancel(context.Background())
 	client := &RPCClient{
-		conn:    conn,
-		codec:   &JSONCodec{},
-		pending: make(map[string]chan *Response),
-		timeout: timeout,
-		ctx:     ctx,
-		cancel:  cancel,
+		conn:      conn,
+		codec:     &JSONCodec{},
+		pending:   make(map[string]chan *Response),
+		writeSlot: make(chan struct{}, 1),
+		timeout:   timeout,
+		ctx:       ctx,
+		cancel:    cancel,
 	}
 
 	client.wg.Add(1)
 	go client.receiver()
 
-	return client, nil
+	return client
 }
 
+// receiver 空闲连接不设读超时；连接失效时唤醒正在等待的所有请求。
 func (c *RPCClient) receiver() {
 	defer c.wg.Done()
 	decoder := json.NewDecoder(c.conn)
@@ -252,13 +304,10 @@ func (c *RPCClient) receiver() {
 		default:
 		}
 
-		c.conn.SetReadDeadline(time.Now().Add(c.timeout))
 		var resp Response
 		if err := decoder.Decode(&resp); err != nil {
-			if err == io.EOF || c.ctx.Err() != nil {
-				return
-			}
-			continue
+			c.shutdown(err)
+			return
 		}
 
 		c.mu.Lock()
@@ -273,8 +322,14 @@ func (c *RPCClient) receiver() {
 	}
 }
 
+// Call 单独计算本次调用的超时，包括等待写入和等待响应。
 func (c *RPCClient) Call(ctx context.Context, method string, args, reply interface{}) error {
-	id := generateID()
+	if c.timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.timeout)
+		defer cancel()
+	}
+	id := strconv.FormatUint(atomic.AddUint64(&c.seq, 1), 10)
 
 	params, err := c.codec.Encode(args)
 	if err != nil {
@@ -288,6 +343,12 @@ func (c *RPCClient) Call(ctx context.Context, method string, args, reply interfa
 		Timeout: c.timeout,
 	}
 
+	if deadline, ok := ctx.Deadline(); ok {
+		req.Timeout = time.Until(deadline)
+		if req.Timeout <= 0 {
+			return context.DeadlineExceeded
+		}
+	}
 	respCh := make(chan *Response, 1)
 	c.mu.Lock()
 	c.pending[id] = respCh
@@ -304,33 +365,85 @@ func (c *RPCClient) Call(ctx context.Context, method string, args, reply interfa
 		return err
 	}
 
-	_, err = c.conn.Write(data)
-	if err != nil {
+	if err := c.writeRequest(ctx, data); err != nil {
 		return err
 	}
-
+	var resp *Response
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case resp := <-respCh:
-		if resp.Error != "" {
-			return fmt.Errorf(resp.Error)
+	case resp = <-respCh:
+	case <-c.ctx.Done():
+		// 收到完整响应后对端可能马上断开，优先把已收到的响应交给调用方。
+		select {
+		case resp = <-respCh:
+		default:
+			return c.terminalErr
 		}
-		if reply != nil && len(resp.Result) > 0 {
-			return c.codec.Decode(resp.Result, reply)
-		}
-		return nil
 	}
+	if resp.Error != "" {
+		return errors.New(resp.Error)
+	}
+	if reply != nil && len(resp.Result) > 0 {
+		return c.codec.Decode(resp.Result, reply)
+	}
+	return nil
 }
 
+// writeRequest 只中断当前写入，不让一个超时请求的 deadline 影响下一次调用。
+func (c *RPCClient) writeRequest(ctx context.Context, data []byte) error {
+	select {
+	case c.writeSlot <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.ctx.Done():
+		return c.terminalErr
+	}
+	defer func() { <-c.writeSlot }()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case <-c.ctx.Done():
+		return c.terminalErr
+	default:
+	}
+	finished := make(chan struct{})    // 写完后结束监听，重置 deadline 前等待监听者退出。
+	watcherDone := make(chan struct{}) // 确认超时监听协程退出后才能交出写权限。
+	go func() {
+		defer close(watcherDone)
+		select {
+		case <-ctx.Done():
+			_ = c.conn.SetWriteDeadline(time.Now())
+		case <-finished:
+		}
+	}()
+	n, err := c.conn.Write(data)
+	close(finished)
+	<-watcherDone
+	_ = c.conn.SetWriteDeadline(time.Time{})
+	if err != nil {
+		// 半条 JSON 留在连接中时不能继续发送，否则下一条请求也会损坏。
+		if n != 0 || ctx.Err() == nil {
+			c.shutdown(err)
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+	return err
+}
+
+// shutdown 保存首次连接错误，通知所有请求，并打断可能阻塞的读写。
+func (c *RPCClient) shutdown(err error) {
+	c.stopOnce.Do(func() { c.terminalErr = err; c.cancel(); _ = c.conn.Close() })
+}
+
+// Close 先关连接再等读取退出；多次调用不会重复关闭。
 func (c *RPCClient) Close() error {
-	c.cancel()
+	c.shutdown(net.ErrClosed)
 	c.wg.Wait()
-	return c.conn.Close()
-}
-
-func generateID() string {
-	return fmt.Sprintf("%d-%d", time.Now().UnixNano(), time.Now().Nanosecond())
+	return nil
 }
 
 type Pool struct {

@@ -34,6 +34,9 @@ func (e *LengthPrefixEncoder) Encode(msg *Message) ([]byte, error) {
 	}
 
 	payloadLen := 4 + len(headerBytes) + len(body)
+	if payloadLen > MaxFrameSize {
+		return nil, fmt.Errorf("frame too large: %d", payloadLen)
+	}
 	result := make([]byte, 4+payloadLen)
 
 	binary.BigEndian.PutUint32(result[0:4], uint32(payloadLen))
@@ -107,20 +110,24 @@ func decodeHeader(data []byte) (map[string]string, error) {
 	return header, nil
 }
 
+// MaxFrameSize 限制单帧负载，不含开头的四字节长度字段。
+const MaxFrameSize = 4 << 20
+
 type Transport struct {
-	conn    net.Conn
-	encoder Encoder
-	decoder Decoder
-	sendCh  chan *Message
-	recvCh  chan *Message
-	closeCh chan struct{}
-	ctx     context.Context
-	cancel  context.CancelFunc
-	wg      sync.WaitGroup
+	conn     net.Conn
+	encoder  Encoder
+	decoder  Decoder
+	sendCh   chan *Message
+	recvCh   chan *Message
+	closeCh  chan struct{} // 广播连接终止，唤醒读、写和正在等消息的调用方。
+	once     sync.Once     // 读错、写错和主动关闭都只关闭一次 socket。
+	closeErr error         // 由 once 发布的底层关闭结果。
+	startMu  sync.Mutex    // 防止 Start 加入协程的同时 Close 已经开始等待。
+	started  bool          // 每条连接只能启动一对读写协程。
+	wg       sync.WaitGroup
 }
 
 func NewTransport(conn net.Conn, encoder Encoder, decoder Decoder) *Transport {
-	ctx, cancel := context.WithCancel(context.Background())
 	return &Transport{
 		conn:    conn,
 		encoder: encoder,
@@ -128,24 +135,35 @@ func NewTransport(conn net.Conn, encoder Encoder, decoder Decoder) *Transport {
 		sendCh:  make(chan *Message, 100),
 		recvCh:  make(chan *Message, 100),
 		closeCh: make(chan struct{}),
-		ctx:     ctx,
-		cancel:  cancel,
 	}
 }
 
+// Start 为当前连接启动一对读写协程；已启动或关闭时不再启动。
 func (t *Transport) Start() {
+	t.startMu.Lock()
+	defer t.startMu.Unlock()
+	select {
+	case <-t.closeCh:
+		return
+	default:
+	}
+	if t.started {
+		return
+	}
+	t.started = true
 	t.wg.Add(2)
 	go t.readLoop()
 	go t.writeLoop()
 }
 
+// readLoop 先读固定长度的包头，长度合法时才为包体分配内存。
 func (t *Transport) readLoop() {
 	defer t.wg.Done()
 
-	headerBuf := make([]byte, 4)
+	headerBuf := make([]byte, 4) // 先用固定缓冲读取长度，不按对端声明直接分配。
 	for {
 		select {
-		case <-t.ctx.Done():
+		case <-t.closeCh:
 			return
 		default:
 		}
@@ -153,17 +171,18 @@ func (t *Transport) readLoop() {
 		t.conn.SetReadDeadline(time.Now().Add(30 * time.Second))
 
 		if _, err := io.ReadFull(t.conn, headerBuf); err != nil {
-			if err != io.EOF {
-				// log error
-			}
-			t.cancel()
+			t.shutdown()
 			return
 		}
 
 		frameLen := binary.BigEndian.Uint32(headerBuf)
+		if frameLen == 0 || frameLen > MaxFrameSize {
+			t.shutdown()
+			return
+		}
 		data := make([]byte, frameLen)
 		if _, err := io.ReadFull(t.conn, data); err != nil {
-			t.cancel()
+			t.shutdown()
 			return
 		}
 
@@ -174,14 +193,13 @@ func (t *Transport) readLoop() {
 
 		select {
 		case t.recvCh <- msg:
-		case <-t.ctx.Done():
-			return
 		case <-t.closeCh:
 			return
 		}
 	}
 }
 
+// writeLoop 串行写入已接收的发送任务，写失败会同时唤醒读端。
 func (t *Transport) writeLoop() {
 	defer t.wg.Done()
 
@@ -190,34 +208,39 @@ func (t *Transport) writeLoop() {
 		case msg := <-t.sendCh:
 			data, err := t.encoder.Encode(msg)
 			if err != nil {
-				t.cancel()
+				t.shutdown()
 				return
 			}
 
 			_, err = t.conn.Write(data)
 			if err != nil {
-				t.cancel()
+				t.shutdown()
 				return
 			}
-		case <-t.ctx.Done():
-			return
 		case <-t.closeCh:
 			return
 		}
 	}
 }
 
+// Send 只表示已入发送队列；连接已断开时返回 net.ErrClosed。
 func (t *Transport) Send(ctx context.Context, msg *Message) error {
 	select {
 	case t.sendCh <- msg:
-		return nil
+		select {
+		case <-t.closeCh:
+			return net.ErrClosed
+		default:
+			return nil
+		}
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-t.closeCh:
-		return fmt.Errorf("transport closed")
+		return net.ErrClosed
 	}
 }
 
+// Recv 优先交付已接收的完整帧；读端退出后不会无限等待。
 func (t *Transport) Recv(ctx context.Context) (*Message, error) {
 	select {
 	case msg := <-t.recvCh:
@@ -225,15 +248,30 @@ func (t *Transport) Recv(ctx context.Context) (*Message, error) {
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-t.closeCh:
-		return nil, fmt.Errorf("transport closed")
+		select {
+		case msg := <-t.recvCh:
+			return msg, nil
+		default:
+			return nil, net.ErrClosed
+		}
 	}
 }
 
+// shutdown 打断阻塞的读写，但不在读写协程内部等待自身退出。
+func (t *Transport) shutdown() {
+	t.once.Do(func() {
+		close(t.closeCh)
+		t.closeErr = t.conn.Close()
+	})
+}
+
+// Close 先打断 socket，再等待所有已启动的协程，重复调用安全。
 func (t *Transport) Close() error {
-	close(t.closeCh)
-	t.cancel()
+	t.startMu.Lock()
+	t.shutdown()
+	t.startMu.Unlock()
 	t.wg.Wait()
-	return t.conn.Close()
+	return t.closeErr
 }
 
 func (t *Transport) LocalAddr() net.Addr  { return t.conn.LocalAddr() }

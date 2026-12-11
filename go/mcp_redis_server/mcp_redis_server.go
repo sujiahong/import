@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"net"
 	"os"
@@ -15,13 +16,19 @@ import (
 	"go.uber.org/zap"
 )
 
+// modelRedis 是模型存储需要的 Redis 命令接口，单测可替换为内存实现。
+type modelRedis interface {
+	Do(string, ...interface{}) (interface{}, error)
+}
+
 // MCP 服务器结构
 type MCPServer struct {
 	addr         string
 	listener     net.Listener
-	redisClient  *su_redis.RedisClient
+	redisClient  modelRedis
+	modelLocks   [64]sync.Mutex // 按上下文 ID 分配锁，避免同一模型的两次修改相互覆盖。
 	handlers     map[string]HandlerFunc
-	modelContext map[string]ModelContext // 模型上下文管理
+	modelContext map[string][]byte // 缓存已持久化的 JSON 字节；发布后只读，不共享可变 map。
 	mu           sync.RWMutex
 	ctx          context.Context
 	cancel       context.CancelFunc
@@ -46,12 +53,6 @@ type MCPResponse struct {
 // 处理器函数类型
 type HandlerFunc func(ctx context.Context, args json.RawMessage) (interface{}, error)
 
-// Redis 命令参数结构
-type RedisCommand struct {
-	Command string        `json:"command"`
-	Args    []interface{} `json:"args"`
-}
-
 // 模型上下文结构
 type ModelContext struct {
 	ID           string                 `json:"id"`
@@ -64,6 +65,10 @@ type ModelContext struct {
 
 // 初始化 MCP 服务器
 func NewMCPServer(addr string, redisAddr string, redisConnNum int) (*MCPServer, error) {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil || !net.ParseIP(host).IsLoopback() && host != "localhost" {
+		return nil, fmt.Errorf("unauthenticated MCP server requires a loopback address")
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 
 	// 初始化 Redis 客户端
@@ -77,7 +82,7 @@ func NewMCPServer(addr string, redisAddr string, redisConnNum int) (*MCPServer, 
 		addr:         addr,
 		redisClient:  redisClient,
 		handlers:     make(map[string]HandlerFunc),
-		modelContext: make(map[string]ModelContext),
+		modelContext: make(map[string][]byte),
 		ctx:          ctx,
 		cancel:       cancel,
 	}, nil
@@ -97,6 +102,7 @@ func (s *MCPServer) handleConnection(conn net.Conn) {
 
 	decoder := json.NewDecoder(conn)
 	encoder := json.NewEncoder(conn)
+	var writeMu sync.Mutex // 同一连接上的多个响应不可同时写入编码器。
 
 	for {
 		select {
@@ -111,12 +117,14 @@ func (s *MCPServer) handleConnection(conn net.Conn) {
 				return
 			}
 			slog.Error("Failed to decode request", zap.Error(err))
-			continue
+			return
 		}
 
 		// 处理请求
 		go func() {
 			resp := s.handleRequest(req)
+			writeMu.Lock()
+			defer writeMu.Unlock()
 			if err := encoder.Encode(resp); err != nil {
 				slog.Error("Failed to encode response", zap.Error(err))
 			}
@@ -207,12 +215,81 @@ func (s *MCPServer) Stop() error {
 // 主函数
 func main() {
 	// 初始化服务器
-	server, err := NewMCPServer(":8080", "localhost:6379", 10)
+	server, err := NewMCPServer("127.0.0.1:8080", "localhost:6379", 10)
 	if err != nil {
 		slog.Error("Failed to create server", zap.Error(err))
 		os.Exit(1)
 	}
 
+	server.registerHandlers()
+	// 启动服务器
+	if err := server.Start(); err != nil {
+		slog.Error("Failed to start server", zap.Error(err))
+		os.Exit(1)
+	}
+
+	// 等待中断信号
+	select {
+	case <-server.ctx.Done():
+	}
+
+	// 停止服务器
+	if err := server.Stop(); err != nil {
+		slog.Error("Failed to stop server", zap.Error(err))
+	}
+}
+
+// lockModel 给当前 ID 加锁，返回解锁函数。锁覆盖读取、修改和写回 Redis 的全过程。
+func (server *MCPServer) lockModel(id string) func() {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(id))
+	mu := &server.modelLocks[h.Sum32()%uint32(len(server.modelLocks))]
+	mu.Lock()
+	return mu.Unlock
+}
+
+// loadModel 先查内存，未命中则查 Redis。解码出的 map 只属于本次请求，可安全修改。
+func (server *MCPServer) loadModel(id string) (ModelContext, error) {
+	var model ModelContext
+	server.mu.RLock()
+	data, ok := server.modelContext[id]
+	server.mu.RUnlock()
+	if !ok {
+		value, err := server.redisClient.Do("GET", "model_ctx:"+id)
+		if err != nil {
+			return model, err
+		}
+		data, ok = value.([]byte)
+		if !ok {
+			return model, fmt.Errorf("model context not found: %s", id)
+		}
+	}
+	if err := json.Unmarshal(data, &model); err != nil {
+		return model, err
+	}
+	if model.ContextData == nil {
+		model.ContextData = make(map[string]interface{})
+	}
+	return model, nil
+}
+
+// saveModel 先保存到 Redis，成功后再替换内存快照，避免持久化失败却能读到新值。
+func (server *MCPServer) saveModel(id string, model ModelContext) error {
+	data, err := json.Marshal(model)
+	if err != nil {
+		return err
+	}
+	if _, err = server.redisClient.Do("SET", "model_ctx:"+id, data); err != nil {
+		return err
+	}
+	server.mu.Lock()
+	server.modelContext[id] = data
+	server.mu.Unlock()
+	return nil
+}
+
+// registerHandlers 只注册明确支持的方法，不接受调用方传入任意 Redis 命令名。
+func (server *MCPServer) registerHandlers() {
 	// 注册模型创建处理器
 	server.Register("model.create", func(ctx context.Context, args json.RawMessage) (interface{}, error) {
 		var params struct {
@@ -236,19 +313,10 @@ func main() {
 			LastAccessed: time.Now(),
 		}
 
-		// 存储到内存
-		server.mu.Lock()
-		server.modelContext[ctxID] = modelCtx
-		server.mu.Unlock()
-
-		// 存储到 Redis
-		ctxData, err := json.Marshal(modelCtx)
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal model context: %v", err)
-		}
-		_, err = server.redisClient.Do("SET", fmt.Sprintf("model_ctx:%s", ctxID), ctxData)
-		if err != nil {
-			return nil, fmt.Errorf("failed to store model context: %v", err)
+		unlock := server.lockModel(ctxID)
+		defer unlock()
+		if err := server.saveModel(ctxID, modelCtx); err != nil {
+			return nil, err
 		}
 
 		return map[string]string{"context_id": ctxID}, nil
@@ -264,35 +332,12 @@ func main() {
 			return nil, fmt.Errorf("invalid params format: %v", err)
 		}
 
-		// 获取模型上下文
-		server.mu.Lock()
-		modelCtx, ok := server.modelContext[params.ContextID]
-		if !ok {
-			server.mu.Unlock()
-			// 尝试从 Redis 加载
-			ctxData, err := server.redisClient.Do("GET", fmt.Sprintf("model_ctx:%s", params.ContextID))
-			if err != nil || ctxData == nil {
-				return nil, fmt.Errorf("model context not found: %s", params.ContextID)
-			}
-
-			ctxStr, ok := ctxData.([]byte)
-			if !ok {
-				return nil, fmt.Errorf("invalid model context data")
-			}
-
-			err = json.Unmarshal(ctxStr, &modelCtx)
-			if err != nil {
-				return nil, fmt.Errorf("failed to unmarshal model context: %v", err)
-			}
-
-			server.modelContext[params.ContextID] = modelCtx
+		unlock := server.lockModel(params.ContextID)
+		defer unlock()
+		modelCtx, err := server.loadModel(params.ContextID)
+		if err != nil {
+			return nil, err
 		}
-
-		// 更新最后访问时间
-		modelCtx.LastAccessed = time.Now()
-		server.modelContext[params.ContextID] = modelCtx
-		server.mu.Unlock()
-
 		// 模拟模型推理
 		// 实际应用中，这里应该调用真实的模型进行推理
 		result := map[string]interface{}{
@@ -301,23 +346,12 @@ func main() {
 			"params": modelCtx.Parameters,
 		}
 
-		// 更新上下文数据
-		server.mu.Lock()
 		modelCtx.ContextData["last_input"] = params.Input
 		modelCtx.ContextData["last_output"] = result
-		server.modelContext[params.ContextID] = modelCtx
-		server.mu.Unlock()
-
-		// 保存到 Redis
-		ctxData, err := json.Marshal(modelCtx)
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal model context: %v", err)
+		modelCtx.LastAccessed = time.Now()
+		if err := server.saveModel(params.ContextID, modelCtx); err != nil {
+			return nil, err
 		}
-		_, err = server.redisClient.Do("SET", fmt.Sprintf("model_ctx:%s", params.ContextID), ctxData)
-		if err != nil {
-			return nil, fmt.Errorf("failed to store model context: %v", err)
-		}
-
 		return result, nil
 	})
 
@@ -331,30 +365,17 @@ func main() {
 			return nil, fmt.Errorf("invalid params format: %v", err)
 		}
 
-		// 获取模型上下文
-		server.mu.Lock()
-		modelCtx, ok := server.modelContext[params.ContextID]
-		if !ok {
-			server.mu.Unlock()
-			return nil, fmt.Errorf("model context not found: %s", params.ContextID)
+		unlock := server.lockModel(params.ContextID)
+		defer unlock()
+		modelCtx, err := server.loadModel(params.ContextID)
+		if err != nil {
+			return nil, err
 		}
-
-		// 更新参数
 		modelCtx.Parameters = params.Parameters
 		modelCtx.LastAccessed = time.Now()
-		server.modelContext[params.ContextID] = modelCtx
-		server.mu.Unlock()
-
-		// 保存到 Redis
-		ctxData, err := json.Marshal(modelCtx)
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal model context: %v", err)
+		if err := server.saveModel(params.ContextID, modelCtx); err != nil {
+			return nil, err
 		}
-		_, err = server.redisClient.Do("SET", fmt.Sprintf("model_ctx:%s", params.ContextID), ctxData)
-		if err != nil {
-			return nil, fmt.Errorf("failed to store model context: %v", err)
-		}
-
 		return map[string]string{"status": "success"}, nil
 	})
 
@@ -367,17 +388,14 @@ func main() {
 			return nil, fmt.Errorf("invalid params format: %v", err)
 		}
 
-		// 删除内存中的上下文
+		unlock := server.lockModel(params.ContextID)
+		defer unlock()
+		if _, err := server.redisClient.Do("DEL", "model_ctx:"+params.ContextID); err != nil {
+			return nil, err
+		}
 		server.mu.Lock()
 		delete(server.modelContext, params.ContextID)
 		server.mu.Unlock()
-
-		// 删除 Redis 中的上下文
-		_, err := server.redisClient.Do("DEL", fmt.Sprintf("model_ctx:%s", params.ContextID))
-		if err != nil {
-			return nil, fmt.Errorf("failed to delete model context: %v", err)
-		}
-
 		return map[string]string{"status": "success"}, nil
 	})
 
@@ -391,15 +409,12 @@ func main() {
 			return nil, fmt.Errorf("invalid params format: %v", err)
 		}
 
-		// 获取模型上下文
-		server.mu.Lock()
-		modelCtx, ok := server.modelContext[params.ContextID]
-		if !ok {
-			server.mu.Unlock()
-			return nil, fmt.Errorf("model context not found: %s", params.ContextID)
+		unlock := server.lockModel(params.ContextID)
+		defer unlock()
+		modelCtx, err := server.loadModel(params.ContextID)
+		if err != nil {
+			return nil, err
 		}
-		server.mu.Unlock()
-
 		// 获取上下文数据
 		value, ok := modelCtx.ContextData[params.Key]
 		if !ok {
@@ -420,47 +435,18 @@ func main() {
 			return nil, fmt.Errorf("invalid params format: %v", err)
 		}
 
-		// 获取模型上下文
-		server.mu.Lock()
-		modelCtx, ok := server.modelContext[params.ContextID]
-		if !ok {
-			server.mu.Unlock()
-			return nil, fmt.Errorf("model context not found: %s", params.ContextID)
+		unlock := server.lockModel(params.ContextID)
+		defer unlock()
+		modelCtx, err := server.loadModel(params.ContextID)
+		if err != nil {
+			return nil, err
 		}
-
-		// 设置上下文数据
 		modelCtx.ContextData[params.Key] = params.Value
 		modelCtx.LastAccessed = time.Now()
-		server.modelContext[params.ContextID] = modelCtx
-		server.mu.Unlock()
-
-		// 保存到 Redis
-		ctxData, err := json.Marshal(modelCtx)
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal model context: %v", err)
+		if err := server.saveModel(params.ContextID, modelCtx); err != nil {
+			return nil, err
 		}
-		_, err = server.redisClient.Do("SET", fmt.Sprintf("model_ctx:%s", params.ContextID), ctxData)
-		if err != nil {
-			return nil, fmt.Errorf("failed to store model context: %v", err)
-		}
-
 		return map[string]string{"status": "success"}, nil
-	})
-
-	// 注册 Redis 命令处理器（保持向后兼容）
-	server.Register("redis.command", func(ctx context.Context, args json.RawMessage) (interface{}, error) {
-		var cmd RedisCommand
-		if err := json.Unmarshal(args, &cmd); err != nil {
-			return nil, fmt.Errorf("invalid command format: %v", err)
-		}
-
-		// 执行 Redis 命令
-		result, err := server.redisClient.Do(cmd.Command, cmd.Args...)
-		if err != nil {
-			return nil, fmt.Errorf("redis command failed: %v", err)
-		}
-
-		return result, nil
 	})
 
 	// 注册 Redis GET 命令处理器（保持向后兼容）
@@ -505,20 +491,4 @@ func main() {
 			return result, nil
 		}
 	})
-
-	// 启动服务器
-	if err := server.Start(); err != nil {
-		slog.Error("Failed to start server", zap.Error(err))
-		os.Exit(1)
-	}
-
-	// 等待中断信号
-	select {
-	case <-server.ctx.Done():
-	}
-
-	// 停止服务器
-	if err := server.Stop(); err != nil {
-		slog.Error("Failed to stop server", zap.Error(err))
-	}
 }

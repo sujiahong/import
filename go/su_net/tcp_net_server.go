@@ -19,6 +19,8 @@ type TcpServer struct {
 	listener     *net.TCPListener    // TCP listener。
 	conns        map[string]*TcpConn // remote addr 到连接的映射。
 	connsMu      sync.Mutex          // 保护 conns。
+	closing      bool                // 由 connsMu 保护，停止后不再登记任何新连接。
+	readers      sync.WaitGroup      // 已登记但还没有退出的读协程。
 	closeOnce    sync.Once           // 保证 Close 只执行一次。
 	pool         *su_util.GoPool     // 业务包处理 worker 池。
 	writeTimeout int64               // 写超时，存储为 time.Duration 的 int64。
@@ -64,11 +66,12 @@ func (ts *TcpServer) acceptLoop() {
 		}
 		tcpConn := newTcpConnWithWriteTimeout(conn, ts.WriteTimeout())
 		key := conn.RemoteAddr().String()
-		ts.connsMu.Lock()
-		tcpConn.SetWriteTimeout(ts.WriteTimeout())
-		ts.conns[key] = tcpConn
-		ts.connsMu.Unlock()
+		if !ts.registerConn(key, tcpConn) {
+			_ = tcpConn.Close()
+			return
+		}
 		go func() {
+			defer ts.readers.Done()
 			defer func() {
 				ts.connsMu.Lock()
 				if ts.conns[key] == tcpConn {
@@ -89,6 +92,22 @@ func (ts *TcpServer) acceptLoop() {
 	}
 }
 
+// registerConn 在同一把锁下登记连接和读协程，保证关闭时不会漏等。
+func (ts *TcpServer) registerConn(key string, conn *TcpConn) bool {
+	ts.connsMu.Lock()
+	defer ts.connsMu.Unlock()
+	if ts.closing {
+		return false
+	}
+	conn.SetWriteTimeout(ts.WriteTimeout())
+	if old := ts.conns[key]; old != nil {
+		_ = old.Close()
+	}
+	ts.conns[key] = conn
+	ts.readers.Add(1)
+	return true
+}
+
 // Close 关闭监听、所有连接和 worker 池。
 func (ts *TcpServer) Close() error {
 	if ts == nil || ts.listener == nil {
@@ -96,6 +115,9 @@ func (ts *TcpServer) Close() error {
 	}
 	var err error
 	ts.closeOnce.Do(func() {
+		ts.connsMu.Lock()
+		ts.closing = true
+		ts.connsMu.Unlock()
 		err = ts.listener.Close()
 		conns := make([]*TcpConn, 0)
 		ts.connsMu.Lock()
@@ -106,6 +128,10 @@ func (ts *TcpServer) Close() error {
 		for _, conn := range conns {
 			conn.Close()
 		}
+		if ts.pool != nil {
+			ts.pool.StopAccepting()
+		}
+		ts.readers.Wait()
 		if ts.pool != nil && !ts.pool.StopAndDrain(DEFAULT_CLOSE_TIMEOUT) {
 			slog.Warn("tcp server pool drain timeout")
 		}

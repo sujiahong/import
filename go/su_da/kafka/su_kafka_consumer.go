@@ -2,6 +2,7 @@ package su_kafka
 
 import (
 	"context"
+	"errors"
 	"runtime"
 	"sync"
 	"time"
@@ -21,7 +22,25 @@ const (
 	KafkaBackpressureDrop
 )
 
-var newSaramaConsumer = sarama.NewConsumer
+// offsetConsumer 除了订阅分区，还能查询该分区下一条新消息的位置。
+type offsetConsumer interface {
+	sarama.Consumer
+	GetOffset(string, int32, int64) (int64, error)
+}
+
+// brokerConsumer 让订阅和查询位置共用同一个 Kafka 客户端。
+type brokerConsumer struct {
+	sarama.Consumer
+	broker sarama.Client
+}
+
+// GetOffset 在首次订阅前，把“从最新开始”转换为一个固定位置。
+func (c *brokerConsumer) GetOffset(topic string, p int32, at int64) (int64, error) {
+	return c.broker.GetOffset(topic, p, at)
+}
+
+// Close 关闭订阅器及其底层客户端；Sarama 不会替订阅器关闭外部传入的客户端。
+func (c *brokerConsumer) Close() error { return errors.Join(c.Consumer.Close(), c.broker.Close()) }
 
 // HandleFunc 是旧版按分区回调的 Kafka 消息处理函数。
 type HandleFunc func(a_partion_id int32, msg *sarama.ConsumerMessage)
@@ -46,7 +65,7 @@ type KafkaConsumerConfig struct {
 type KafkaConsumer struct {
 	AddrSlice        []string              // Kafka broker 地址列表。
 	Topic            string                // 当前消费的 topic。
-	client           sarama.Consumer       // 当前底层 Sarama consumer。
+	client           offsetConsumer        // 当前底层 Sarama consumer。
 	cfg              KafkaConsumerConfig   // 最近一次创建 consumer 使用的配置。
 	mu               sync.RWMutex          // 保护 client 读写和重连交换。
 	reconnectMu      sync.Mutex            // 串行化 consumer 重连流程。
@@ -58,6 +77,7 @@ type KafkaConsumer struct {
 	cancel           func()                // 取消 consumer 生命周期上下文。
 	closeOnce        sync.Once             // 保证 Close 只执行一次。
 	wg               sync.WaitGroup        // 等待分区消费 goroutine 退出。
+	active           map[int32]bool        // 正在消费的分区，由 mu 保护，防止同一分区启动两个读取循环。
 	poolMu           sync.Mutex            // 保护 worker 池惰性创建。
 	workerNum        uint32                // 实际使用的 worker 数量。
 	queueSize        uint32                // worker 池任务队列大小。
@@ -146,10 +166,23 @@ func (kc *KafkaConsumer) ConsumeOnePartion(a_partion_id int32) {
 		slog.Error("kafka consumer is not connected")
 		return
 	}
+	kc.mu.Lock()
+	if kc.client == nil || kc.ctx.Err() != nil || kc.active[a_partion_id] {
+		kc.mu.Unlock()
+		return
+	}
+	if kc.active == nil {
+		kc.active = make(map[int32]bool)
+	}
+	kc.active[a_partion_id] = true
 	kc.ensurePool(0)
 	kc.wg.Add(1)
+	kc.mu.Unlock()
 	go func() {
 		defer kc.wg.Done()
+		defer func() { kc.mu.Lock(); delete(kc.active, a_partion_id); kc.mu.Unlock() }()
+		// next 是本分区下次订阅的起点。只在首次查询成功之前使用 OffsetNewest。
+		next := int64(sarama.OffsetNewest)
 		defer su_util.RecoverPanic()
 		for {
 			client := kc.getClient()
@@ -159,7 +192,18 @@ func (kc *KafkaConsumer) ConsumeOnePartion(a_partion_id int32) {
 				}
 				continue
 			}
-			pc, err := client.ConsumePartition(kc.Topic, a_partion_id, sarama.OffsetNewest)
+			var pc sarama.PartitionConsumer
+			var err error
+			if next == sarama.OffsetNewest {
+				var initial int64
+				initial, err = client.GetOffset(kc.Topic, a_partion_id, sarama.OffsetNewest)
+				if err == nil {
+					next = initial
+				}
+			}
+			if err == nil {
+				pc, err = client.ConsumePartition(kc.Topic, a_partion_id, next)
+			}
 			if err != nil {
 				slog.Error("failed to start consumer for partition", zap.Error(err), zap.Int32("partion_id", a_partion_id))
 				if reconnectErr := kc.reconnectConsumer(); reconnectErr != nil {
@@ -170,7 +214,7 @@ func (kc *KafkaConsumer) ConsumeOnePartion(a_partion_id int32) {
 				}
 				continue
 			}
-			if !kc.consumePartitionMessages(pc, a_partion_id) {
+			if !kc.consumePartitionMessages(pc, a_partion_id, &next) {
 				return
 			}
 			if !kc.waitRetry(a_partion_id) {
@@ -181,8 +225,20 @@ func (kc *KafkaConsumer) ConsumeOnePartion(a_partion_id int32) {
 }
 
 // consumePartitionMessages 读取分区消息与错误；返回 true 表示需要外层重建 PartitionConsumer。
-func (kc *KafkaConsumer) consumePartitionMessages(pc sarama.PartitionConsumer, a_partion_id int32) bool {
-	defer pc.AsyncClose()
+func (kc *KafkaConsumer) consumePartitionMessages(pc sarama.PartitionConsumer, a_partion_id int32, next *int64) bool {
+	// 不同 worker 可能乱序完成。例如 11 失败、14 成功，下次要从 11 重读。
+	// 已成功的 14 可能再投递一次；这里保证不跳过失败消息，不保证只投递一次。
+	var pending sync.WaitGroup // 本次订阅已交给 worker、尚未结束的任务数。
+	var failureMu sync.Mutex   // 多个 worker 都可能报告失败，保护 firstFailed。
+	firstFailed := int64(-1)   // 当前订阅中最早失败的位置；-1 表示没有失败。
+	defer func() {
+		_ = pc.Close()
+		pending.Wait()
+		if firstFailed >= 0 {
+			*next = firstFailed
+		}
+	}()
+
 	for {
 		select {
 		case <-kc.ctx.Done():
@@ -207,7 +263,20 @@ func (kc *KafkaConsumer) consumePartitionMessages(pc sarama.PartitionConsumer, a
 			if kc.logMessages {
 				slog.Info("kafka message", zap.Int32("partition", msg.Partition), zap.Int64("offset", msg.Offset))
 			}
-			kc.dispatchMessage(msg, a_partion_id)
+			// 先记下一条的位置，结束订阅时再根据失败记录决定是否回退。
+			offset := msg.Offset
+			*next = offset + 1
+			pending.Add(1)
+			kc.submitMessage(msg, a_partion_id, func(ok bool) {
+				if !ok {
+					failureMu.Lock()
+					if firstFailed < 0 || offset < firstFailed {
+						firstFailed = offset
+					}
+					failureMu.Unlock()
+				}
+				pending.Done()
+			})
 		}
 	}
 }
@@ -228,7 +297,7 @@ func (kc *KafkaConsumer) waitRetry(partitionID int32) bool {
 }
 
 // getClient 并发安全地返回当前 sarama consumer。
-func (kc *KafkaConsumer) getClient() sarama.Consumer {
+func (kc *KafkaConsumer) getClient() offsetConsumer {
 	if kc == nil {
 		return nil
 	}
@@ -279,7 +348,6 @@ func (kc *KafkaConsumer) Close() {
 			kc.cancel()
 		}
 		kc.reconnectMu.Lock()
-		defer kc.reconnectMu.Unlock()
 		kc.mu.Lock()
 		client := kc.client
 		kc.client = nil
@@ -287,6 +355,7 @@ func (kc *KafkaConsumer) Close() {
 		if client != nil {
 			_ = client.Close()
 		}
+		kc.reconnectMu.Unlock()
 		done := make(chan struct{})
 		go func() {
 			kc.wg.Wait()
@@ -308,34 +377,54 @@ func (kc *KafkaConsumer) Close() {
 }
 
 // newKafkaConsumerClient 根据配置创建底层 sarama consumer。
-func newKafkaConsumerClient(cfg KafkaConsumerConfig) (sarama.Consumer, error) {
+func newKafkaConsumerClient(cfg KafkaConsumerConfig) (offsetConsumer, error) {
 	config := sarama.NewConfig()
 	config.ClientID = cfg.ClientID
 	config.Consumer.Return.Errors = true
 	config.Consumer.Offsets.Initial = sarama.OffsetNewest
 	config.Consumer.Offsets.AutoCommit.Interval = 10 * time.Second
 	config.Consumer.MaxProcessingTime = 10 * time.Second
-	return newSaramaConsumer(cfg.AddrSlice, config)
+	broker, err := sarama.NewClient(cfg.AddrSlice, config)
+	if err != nil {
+		return nil, err
+	}
+	consumer, err := sarama.NewConsumerFromClient(broker)
+	if err != nil {
+		_ = broker.Close()
+		return nil, err
+	}
+	return &brokerConsumer{consumer, broker}, nil
 }
 
 // dispatchMessage 将 Kafka 消息投递到 worker 池，并按配置选择阻塞或丢弃策略。
 func (kc *KafkaConsumer) dispatchMessage(msg *sarama.ConsumerMessage, partionID int32) {
+	kc.submitMessage(msg, partionID, func(bool) {})
+}
+
+// submitMessage 将消息交给 worker；complete 恰好调用一次，告知是否允许越过此位置。
+func (kc *KafkaConsumer) submitMessage(msg *sarama.ConsumerMessage, partionID int32, complete func(bool)) {
 	kc.poolMu.Lock()
 	pool := kc.pool
 	kc.poolMu.Unlock()
 	if pool == nil || msg == nil {
+		complete(false)
 		return
 	}
 	task := func() {
+		ok := false
+		defer func() { complete(ok) }()
 		if kc.messageFunc != nil {
 			if err := kc.messageFunc(kc.ctx, msg); err != nil {
 				slog.Error("kafka message handler failed", zap.Error(err), zap.Int32("partition", msg.Partition), zap.Int64("offset", msg.Offset))
+				return
 			}
+			ok = true
 			return
 		}
 		if kc.processFunc != nil {
 			kc.processFunc(partionID, msg)
 		}
+		ok = true
 	}
 	shardingID := uint64(msg.Offset)
 	if msg.Offset < 0 {
@@ -343,11 +432,13 @@ func (kc *KafkaConsumer) dispatchMessage(msg *sarama.ConsumerMessage, partionID 
 	}
 	if kc.backpressureMode == KafkaBackpressureDrop {
 		if !pool.TrySendTask(shardingID, task) {
+			complete(true) // 配置了主动丢弃：队列满时不要求重读该条消息。
 			slog.Warn("kafka consumer task dropped", zap.Int32("partition", partionID), zap.Int64("offset", msg.Offset))
 		}
 		return
 	}
 	if !pool.SendTask(shardingID, task) {
+		complete(false)
 		slog.Warn("kafka consumer task rejected", zap.Int32("partition", partionID), zap.Int64("offset", msg.Offset))
 	}
 }

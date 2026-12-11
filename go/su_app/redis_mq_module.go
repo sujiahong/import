@@ -20,6 +20,12 @@ app.Register(su_app.NewRedisMQModule(su_mq.RedisListConsumerConfig{
     RetryPolicy: su_mq.FixedRetry{MaxAttempts: 3, Delay: time.Second},
     DeadLetter:  su_mq.NewMemoryDeadLetter(),
     Idempotency: su_mq.NewMemoryIdempotency(),
+    MessageID: func(msg su_mq.RedisListMessage) string {
+        // 此例的 JSON 消息带唯一事件号；没有事件号时不把内容相同的两条消息合并。
+        var event struct { EventID string `json:"event_id"` }
+        if json.Unmarshal(msg.Value, &event) != nil { return "" }
+        return event.EventID
+    },
 }, func(ctx context.Context, msg su_mq.RedisListMessage) error {
     // 业务处理
     return nil

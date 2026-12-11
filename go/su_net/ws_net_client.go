@@ -27,6 +27,7 @@ type WSClient struct {
 	reconnectEnabled  int32          // 是否启用自动重连，按 atomic 访问。
 	reconnecting      int32          // 是否正在重连，按 atomic 访问。
 	reconnectInterval time.Duration  // 自动重连间隔。
+	readLimit         int64          // 每条 WebSocket 消息允许的最大字节数，创建后不变。
 	writeTimeout      int64          // 写超时，存储为 time.Duration 的 int64。
 	dataHandler       *TcpNetHandler // 业务数据包处理函数。
 }
@@ -45,6 +46,7 @@ func CreateWSClientWithConfig(addr string, cfg WSNetConfig, connNum ...int) (*WS
 	url := normalizeWSURL(addr)
 	client := &WSClient{
 		Addr:              url,
+		readLimit:         cfg.MaxMessageSize,
 		done:              make(chan struct{}),
 		reconnectInterval: time.Duration(RECONNECT_INTERVAL) * time.Second,
 		writeTimeout:      int64(cfg.WriteTimeout),
@@ -57,8 +59,9 @@ func CreateWSClientWithConfig(addr string, cfg WSNetConfig, connNum ...int) (*WS
 			_ = client.Close()
 			return nil, err
 		}
-		client.addConn(conn)
-		client.startReadLoop(conn)
+		if !client.addConn(conn) {
+			return nil, su_errors.New(su_errors.CodeUnavailable, "websocket client is closed")
+		}
 	}
 	go client.heartbeatLoop()
 	return client, nil
@@ -117,17 +120,25 @@ func (wc *WSClient) getConns() []*WSConn {
 	return conns
 }
 
-// addConn 将新连接加入连接池，并将客户端写超时同步到新连接。
-func (wc *WSClient) addConn(conn *WSConn) {
-	wc.connMu.Lock()
-	if conn != nil {
-		conn.SetWriteTimeout(wc.WriteTimeout())
+// addConn 登记已拨通的连接并启动读取；若 Close 先取得锁，则直接关闭晚到的连接。
+func (wc *WSClient) addConn(conn *WSConn) bool {
+	if conn == nil {
+		return false
 	}
+	wc.connMu.Lock()
+	if atomic.LoadInt32(&wc.closed) != 0 {
+		wc.connMu.Unlock()
+		_ = conn.Close()
+		return false
+	}
+	conn.SetWriteTimeout(wc.WriteTimeout())
 	wc.connList = append(wc.connList, conn)
 	if wc.Conn == nil {
 		wc.Conn = conn
 	}
+	wc.startReadLoop(conn)
 	wc.connMu.Unlock()
+	return true
 }
 
 // removeConn 从连接池移除连接，返回连接是否存在。
@@ -160,8 +171,8 @@ func (wc *WSClient) clearConns() []*WSConn {
 		return nil
 	}
 	wc.connMu.Lock()
-	conns := make([]*WSConn, len(wc.connList))
-	copy(conns, wc.connList)
+	atomic.StoreInt32(&wc.closed, 1)
+	conns := wc.connList
 	wc.connList = nil
 	wc.Conn = nil
 	wc.connMu.Unlock()
@@ -196,12 +207,14 @@ func (wc *WSClient) EnableReconnect(interval ...time.Duration) {
 	if wc == nil {
 		return
 	}
+	wc.connMu.Lock()
 	if len(interval) > 0 && interval[0] > 0 {
 		wc.reconnectInterval = interval[0]
 	}
 	if wc.reconnectInterval <= 0 {
 		wc.reconnectInterval = time.Duration(RECONNECT_INTERVAL) * time.Second
 	}
+	wc.connMu.Unlock()
 	atomic.StoreInt32(&wc.reconnectEnabled, 1)
 }
 
@@ -234,7 +247,7 @@ func (wc *WSClient) dialConn() (*WSConn, error) {
 	if err != nil {
 		return nil, su_errors.WrapRetryable(su_errors.CodeUnavailable, "dial websocket failed", err)
 	}
-	return newWSConnWithWriteTimeout(conn, wc.WriteTimeout()), nil
+	return newWSConnWithConfig(conn, WSNetConfig{WriteTimeout: wc.WriteTimeout(), MaxMessageSize: wc.readLimit}), nil
 }
 
 // ensureConnections 补齐连接池到配置连接数。
@@ -254,8 +267,9 @@ func (wc *WSClient) ensureConnections() error {
 		if err != nil {
 			return err
 		}
-		wc.addConn(conn)
-		wc.startReadLoop(conn)
+		if !wc.addConn(conn) {
+			return su_errors.New(su_errors.CodeUnavailable, "websocket client is closed")
+		}
 	}
 	return nil
 }
@@ -267,7 +281,9 @@ func (wc *WSClient) scheduleReconnect() {
 	}
 	go func() {
 		defer atomic.StoreInt32(&wc.reconnecting, 0)
+		wc.connMu.RLock()
 		interval := wc.reconnectInterval
+		wc.connMu.RUnlock()
 		if interval <= 0 {
 			interval = time.Duration(RECONNECT_INTERVAL) * time.Second
 		}
@@ -344,9 +360,8 @@ func (wc *WSClient) Close() error {
 	if wc == nil {
 		return nil
 	}
-	atomic.StoreInt32(&wc.closed, 1)
-	wc.stopHeartbeat()
 	conns := wc.clearConns()
+	wc.stopHeartbeat()
 	var err error
 	for _, conn := range conns {
 		if closeErr := conn.Close(); closeErr != nil && err == nil {

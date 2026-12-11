@@ -54,8 +54,9 @@ func CreateTcpClientWithConfig(addr string, cfg TcpNetConfig, connNum ...int) (*
 			_ = client.Close()
 			return nil, err
 		}
-		client.addConn(conn)
-		client.startReadLoop(conn)
+		if !client.addConn(conn) {
+			return nil, su_errors.New(su_errors.CodeUnavailable, "tcp client is closed")
+		}
 	}
 	go client.heartbeatLoop()
 	return client, nil
@@ -106,17 +107,25 @@ func (tc *TcpClient) getConns() []*TcpConn {
 	return conns
 }
 
-// addConn 将新连接加入连接池，并将客户端写超时同步到新连接。
-func (tc *TcpClient) addConn(conn *TcpConn) {
-	tc.connMu.Lock()
-	if conn != nil {
-		conn.SetWriteTimeout(tc.WriteTimeout())
+// addConn 登记已拨通的连接并启动读取；若 Close 先取得锁，则直接关闭晚到的连接。
+func (tc *TcpClient) addConn(conn *TcpConn) bool {
+	if conn == nil {
+		return false
 	}
+	tc.connMu.Lock()
+	if atomic.LoadInt32(&tc.closed) != 0 {
+		tc.connMu.Unlock()
+		_ = conn.Close()
+		return false
+	}
+	conn.SetWriteTimeout(tc.WriteTimeout())
 	tc.connList = append(tc.connList, conn)
 	if tc.Conn == nil {
 		tc.Conn = conn
 	}
+	tc.startReadLoop(conn)
 	tc.connMu.Unlock()
+	return true
 }
 
 // removeConn 从连接池移除连接，返回连接是否存在。
@@ -149,8 +158,8 @@ func (tc *TcpClient) clearConns() []*TcpConn {
 		return nil
 	}
 	tc.connMu.Lock()
-	conns := make([]*TcpConn, len(tc.connList))
-	copy(conns, tc.connList)
+	atomic.StoreInt32(&tc.closed, 1)
+	conns := tc.connList
 	tc.connList = nil
 	tc.Conn = nil
 	tc.connMu.Unlock()
@@ -185,12 +194,14 @@ func (tc *TcpClient) EnableReconnect(interval ...time.Duration) {
 	if tc == nil {
 		return
 	}
+	tc.connMu.Lock()
 	if len(interval) > 0 && interval[0] > 0 {
 		tc.reconnectInterval = interval[0]
 	}
 	if tc.reconnectInterval <= 0 {
 		tc.reconnectInterval = time.Duration(RECONNECT_INTERVAL) * time.Second
 	}
+	tc.connMu.Unlock()
 	atomic.StoreInt32(&tc.reconnectEnabled, 1)
 }
 
@@ -247,8 +258,9 @@ func (tc *TcpClient) ensureConnections() error {
 		if err != nil {
 			return err
 		}
-		tc.addConn(conn)
-		tc.startReadLoop(conn)
+		if !tc.addConn(conn) {
+			return su_errors.New(su_errors.CodeUnavailable, "tcp client is closed")
+		}
 	}
 	return nil
 }
@@ -260,7 +272,9 @@ func (tc *TcpClient) scheduleReconnect() {
 	}
 	go func() {
 		defer atomic.StoreInt32(&tc.reconnecting, 0)
+		tc.connMu.RLock()
 		interval := tc.reconnectInterval
+		tc.connMu.RUnlock()
 		if interval <= 0 {
 			interval = time.Duration(RECONNECT_INTERVAL) * time.Second
 		}
@@ -337,9 +351,8 @@ func (tc *TcpClient) Close() error {
 	if tc == nil {
 		return nil
 	}
-	atomic.StoreInt32(&tc.closed, 1)
-	tc.stopHeartbeat()
 	conns := tc.clearConns()
+	tc.stopHeartbeat()
 	var err error
 	for _, conn := range conns {
 		if closeErr := conn.Close(); closeErr != nil && err == nil {

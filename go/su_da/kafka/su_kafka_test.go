@@ -348,6 +348,11 @@ func TestKafkaConsumerResubscribesAfterPartitionChannelClose(t *testing.T) {
 	if got := waitKafkaMessage(t, received); got != "second" {
 		t.Fatalf("second message = %q, want second", got)
 	}
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	if len(fc.offsets) != 2 || fc.offsets[0] != 1 || fc.offsets[1] != 2 {
+		t.Fatalf("subscription offsets %v, want [1 2]", fc.offsets)
+	}
 	if fc.consumeCalls.Load() < 2 {
 		t.Fatalf("consume calls = %d, want at least 2", fc.consumeCalls.Load())
 	}
@@ -471,9 +476,12 @@ func (fp *fakeSyncProducer) AddMessageToTxn(msg *sarama.ConsumerMessage, groupID
 type fakeConsumer struct {
 	mu                 sync.Mutex
 	partitionConsumers []sarama.PartitionConsumer
+	offsets            []int64
 	consumeCalls       atomic.Int32
 	closed             atomic.Bool
 }
+
+func (fc *fakeConsumer) GetOffset(string, int32, int64) (int64, error) { return 1, nil }
 
 func (fc *fakeConsumer) Topics() ([]string, error) { return []string{"test"}, nil }
 
@@ -483,6 +491,7 @@ func (fc *fakeConsumer) ConsumePartition(topic string, partition int32, offset i
 	fc.consumeCalls.Add(1)
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
+	fc.offsets = append(fc.offsets, offset)
 	if len(fc.partitionConsumers) == 0 {
 		return nil, errors.New("no partition consumer")
 	}

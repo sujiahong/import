@@ -58,7 +58,8 @@ type ProcessorOptions struct {
 
 // Processor 负责围绕业务 handler 执行幂等检查、重试、死信和指标记录。
 type Processor struct {
-	opts ProcessorOptions // 当前处理器配置。
+	locks messageLocks     // 兼容旧幂等接口：至少在当前 Processor 内按业务 ID 排队。
+	opts  ProcessorOptions // 当前处理器配置。
 }
 
 // NewProcessor 创建消息处理器，并补齐缺省组件。
@@ -76,7 +77,20 @@ func (p *Processor) Process(ctx context.Context, msg Message, handler Handler) e
 	}
 	opts := normalizeProcessorOptions(p.opts)
 	msgID := messageID(msg)
-	if opts.Idempotency != nil {
+	_, noop := opts.Idempotency.(NopIdempotency)
+	dedup := !noop && msgID != "" // 没有业务编号的 Redis 消息逐条处理，不按内容猜测是否重复。
+	if dedup {
+		// 优先使用幂等存储提供的锁，以便多个 Processor 共享同一处理顺序。
+		locker, ok := opts.Idempotency.(IdempotencyLocker)
+		if !ok {
+			locker = &p.locks
+		}
+		release, err := locker.LockMessage(ctx, msgID)
+		if err != nil {
+			opts.Metrics.ConsumeError(msg, err)
+			return err
+		}
+		defer release()
 		seen, err := opts.Idempotency.Seen(ctx, msgID)
 		if err != nil {
 			opts.Metrics.ConsumeError(msg, err)
@@ -92,7 +106,7 @@ func (p *Processor) Process(ctx context.Context, msg Message, handler Handler) e
 	for attempt := 0; ; attempt++ {
 		err = handler(ctx, msg)
 		if err == nil {
-			if opts.Idempotency != nil {
+			if dedup {
 				if markErr := opts.Idempotency.Mark(ctx, msgID); markErr != nil {
 					opts.Metrics.ConsumeError(msg, markErr)
 					return markErr
@@ -142,13 +156,16 @@ func normalizeProcessorOptions(opts ProcessorOptions) ProcessorOptions {
 	return opts
 }
 
-// messageID 生成幂等使用的消息 ID，优先使用显式 ID 和 Kafka offset。
+// messageID 生成幂等使用的消息 ID，优先使用显式 ID 和 Kafka offset。Redis 未提供 ID 时返回空串，不做去重。
 func messageID(msg Message) string {
 	if msg.ID != "" {
 		return msg.ID
 	}
 	if msg.Source == "kafka" && msg.Offset >= 0 {
 		return fmt.Sprintf("%s:%s:%d:%d", msg.Source, msg.Topic, msg.Partition, msg.Offset)
+	}
+	if msg.Source == "redis" {
+		return ""
 	}
 	h := fnv.New64a()
 	_, _ = h.Write([]byte(msg.Source))
