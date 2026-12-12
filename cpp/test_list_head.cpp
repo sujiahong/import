@@ -6,11 +6,11 @@ void test_single_list() {
     std::cout << "=== 测试单链表 ===" << std::endl;
     
     // 创建根节点
-    _single_list_head root;
+    _single_list_link root;
     root.next_ptr = nullptr;
     
     // 创建测试节点
-    _single_list_head node1, node2, node3;
+    _single_list_link node1, node2, node3;
     node1.next_ptr = nullptr;
     node2.next_ptr = nullptr;
     node3.next_ptr = nullptr;
@@ -23,7 +23,7 @@ void test_single_list() {
     
     // 测试 pop 操作
     std::cout << "测试 pop 操作" << std::endl;
-    _single_list_head* popped = slh_pop(&root);
+    _single_list_link* popped = slh_pop(&root);
     std::cout << "弹出节点: " << popped << std::endl;
     popped = slh_pop(&root);
     std::cout << "弹出节点: " << popped << std::endl;
@@ -41,7 +41,7 @@ void test_double_list() {
     std::cout << "=== 测试双链表 ===" << std::endl;
     
     // 创建根节点
-    _double_list_head root;
+    _double_list_link root;
     root.prev_ptr = nullptr;
     root.next_ptr = nullptr;
     
@@ -49,7 +49,7 @@ void test_double_list() {
     std::cout << "测试 is_empty: " << (dlh_is_empty(&root) ? "空" : "非空") << std::endl;
     
     // 创建测试节点
-    _double_list_head node1, node2, node3, node4;
+    _double_list_link node1, node2, node3, node4;
     node1.prev_ptr = nullptr;
     node1.next_ptr = nullptr;
     node2.prev_ptr = nullptr;
@@ -68,7 +68,7 @@ void test_double_list() {
     
     // 测试 left_pop 操作
     std::cout << "测试 left_pop 操作" << std::endl;
-    _double_list_head* popped = dlh_left_pop(&root);
+    _double_list_link* popped = dlh_left_pop(&root);
     std::cout << "左弹节点: " << popped << std::endl;
     popped = dlh_left_pop(&root);
     std::cout << "左弹节点: " << popped << std::endl;

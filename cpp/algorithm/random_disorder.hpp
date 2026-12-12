@@ -2,8 +2,9 @@
 #define _RANDOM_DISORDER_HPP_
 
 #include <vector>
-#include <unordered_set>
+#include <unordered_map>
 #include <iostream>
+#include <cstdint>
 #include <cstdlib>
 #include <random>
 #include "../toolbox/time_function.hpp"
@@ -16,12 +17,11 @@ namespace su
 {
 
 /////产生[min--max]范围随机数
-int RangeRandom(int a_min, int a_max)
+inline int RangeRandom(int a_min, int a_max)
 {
     if (a_max < a_min)
         return 0;
-    static std::random_device rd;
-    static std::mt19937 gen(rd());
+    static thread_local std::mt19937 gen(std::random_device{}());
     std::uniform_int_distribution<> distrib(a_min, a_max);
     int rand_num = distrib(gen);
     return rand_num;
@@ -34,45 +34,55 @@ int RangeRandomV2(int a_min, int a_max)
     return rand() % (a_max-a_min+1) + a_min;
 }
 
-int UniformRangeRandom(int a_min, int a_max)
+inline int UniformRangeRandom(int a_min, int a_max)
 {
     if (a_max < a_min)
         return 0;
-    int range = a_max - a_min + 1;
-    int bucket_size = RAND_MAX / range;
-    int r;
-    do {
-        r = rand() / bucket_size; ///映射到 [0, range-1]
-    }while(r >= range);
-    return r + a_min;
+
+    const std::int64_t range = static_cast<std::int64_t>(a_max) - a_min + 1;
+    const std::int64_t base = static_cast<std::int64_t>(RAND_MAX) + 1;
+    for (;;)
+    {
+        std::int64_t sample = std::rand();
+        std::int64_t sample_count = base;
+        // 一次 rand() 覆盖不了目标区间时，按 base 进制拼接随机数。
+        while (sample_count < range)
+        {
+            sample = sample * base + std::rand();
+            sample_count *= base;
+        }
+
+        // 每个结果分配相同数量的样本，抽到无法均分的余数部分就重抽。
+        const std::int64_t bucket_size = sample_count / range;
+        if (sample < bucket_size * range)
+            return static_cast<int>(a_min + sample / bucket_size);
+    }
 }
 
-/////1-n数，m元排列,,, floyd 随机取样
-void FloydSample(int n, int m, std::vector<int>& a_vec)
+// 从 [1, n] 中等概率抽取 m 个不同的数，每种排列等可能。
+inline void FloydSample(int n, int m, std::vector<int>& a_vec)
 {
-    if (m > n || m < 0 || n < 0)
-    {
-        a_vec.clear();
+    a_vec.clear();
+    if (m <= 0 || m > n)
         return;
-    }
-    a_vec.resize(m);///////设置数组大小
-    a_vec.clear();////////清除数据,并不清除内存，只是改变大小
-    std::unordered_set<int> unod_set(n+m);
-    int r = 0;
-    for (int j = n - m + 1; j <= n; ++j)
+
+    a_vec.reserve(m);
+    std::unordered_map<int, int> positions;
+    positions.reserve(m);
+    for (int i = 0; i < m; ++i)
     {
-        r = RangeRandom(1, j);
-        //std::cout << "r="<<r <<" j="<<j<<" capacity="<<a_vec.capacity()<<std::endl;
-        if (unod_set.find(r) == unod_set.end())
+        const int upper = n - m + i + 1;
+        const int value = RangeRandom(1, upper);
+        const auto found = positions.find(value);
+        if (found != positions.end())
         {
-            unod_set.insert(r);
-            a_vec.push_back(r);
+            // upper 本轮才进入抽取范围，可以替换重复数字原来的位置。
+            const int previous = found->second;
+            a_vec[previous] = upper;
+            positions[upper] = previous;
         }
-        else
-        {
-            unod_set.insert(j);
-            a_vec.push_back(j);
-        }
+        positions[value] = i;
+        a_vec.push_back(value);
     }
 }
 

@@ -5,6 +5,7 @@
 #ifndef _EVENT_LOOP_HPP_
 #define _EVENT_LOOP_HPP_
 
+#include <algorithm>
 #include <atomic>
 #include <unordered_map>
 #include <vector>

@@ -15,16 +15,16 @@
 #include <sys/epoll.h>
 #include <netinet/in.h>
 #include <errno.h>
-#include <string>
+#include <cstring>
 
-void main()
+int main()
 {
     int sock_fd;
     int ret = 0;
     sock_fd = socket(PF_INET, SOCK_STREAM, 0);
 
     struct sockaddr_in my_addr;
-    memset(&my_addr, 0, sizeof(my_addr));
+    std::memset(&my_addr, 0, sizeof(my_addr));
     my_addr.sin_family = AF_INET;
     my_addr.sin_port = htons(5679);
     my_addr.sin_addr.s_addr = htonl(INADDR_ANY); 

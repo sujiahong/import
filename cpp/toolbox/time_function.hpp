@@ -6,6 +6,7 @@
 #include <string>
 #include <cstring>
 #include <chrono>
+#include <stdexcept>
 
 #define DAY_SECONDS 86400
 #define HOUR_SECONDS 3600

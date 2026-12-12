@@ -34,7 +34,7 @@ T String2Number(const std::string& a_str)
 }
 // 特化字符串类型
 template<>
-std::string String2Number<std::string>(const std::string& a_str)
+inline std::string String2Number<std::string>(const std::string& a_str)
 {
     return a_str;
 }
@@ -286,7 +286,7 @@ std::string Container2String(const std::unordered_map<K,V>& m, const std::string
 }
 
 /////替换字符串A中所有字串B为子串C
-std::string replace_all(std::string origin_str, const std::string& old_value, const std::string& new_value)
+inline std::string replace_all(std::string origin_str, const std::string& old_value, const std::string& new_value)
 {
     if (origin_str.empty())
         return "";
@@ -300,7 +300,7 @@ std::string replace_all(std::string origin_str, const std::string& old_value, co
     }
     return origin_str;
 }
-std::string replace_all_fast(const std::string& origin_str, const std::string& old_value, const std::string& new_value)//快速版
+inline std::string replace_all_fast(const std::string& origin_str, const std::string& old_value, const std::string& new_value)//快速版
 {
     if (origin_str.empty())
         return "";
