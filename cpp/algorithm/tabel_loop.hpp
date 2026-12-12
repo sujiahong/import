@@ -1,213 +1,94 @@
-
 #ifndef _TABEL_LOOP_HPP_
 #define _TABEL_LOOP_HPP_
 
+#include <functional>
 #include <set>
 #include <vector>
-#include <functional>
 
 namespace su
 {
-
-/*
-a_container   [in] 数据容器
-a_start       [in out] 传入开始位置，传出下一次开始位置
-a_out_vec     [out]  输出列表
-a_limit_num   [in]   列表数量限制
-a_condition_func [in] 函数指针，限制条件
-*/
-template <typename T> //////////////T 只支持简单类型，不支持组合类型
-void GetLoopSetData(std::set<T> &a_containor, T& a_start, std::vector<T> &a_out_vec, const unsigned int a_limit_num, bool (*a_condition_func)(const T&))
+namespace detail
 {
-    if (a_containor.size() <= 0)
+// 从起点最多遍历一圈。过滤函数返回 true 时跳过该元素。
+template <typename Container, typename Condition>
+typename Container::const_iterator ReadLoop(
+    const Container& container, typename Container::const_iterator start,
+    std::vector<typename Container::value_type>& output, unsigned int limit,
+    const Condition& skip)
+{
+    auto current = start;
+    auto first = container.end();
+    do
     {
+        if (!skip || !skip(*current))
+        {
+            if (output.empty())
+                first = current;
+            output.push_back(*current);
+        }
+
+        ++current;
+        if (current == container.end())
+            current = container.begin();
+    } while (current != start && output.size() < limit);
+
+    // 取满时从下一项继续；一圈仍未取满时从首个有效项继续。
+    return output.size() == limit ? current : first;
+}
+}
+
+// 每次覆盖输出列表。起始值不存在时从头读取，返回下一次读取的起始值。
+template <typename T>
+void GetLoopSetData(std::set<T>& a_container, T& a_start, std::vector<T>& a_out_vec,
+                    unsigned int a_limit_num, std::function<bool(const T&)> a_condition_func)
+{
+    a_out_vec.clear();
+    if (a_container.empty() || a_limit_num == 0)
+        return;
+
+    auto start = a_container.find(a_start);
+    if (start == a_container.end())
+        start = a_container.begin();
+
+    const auto next = detail::ReadLoop(a_container, start, a_out_vec, a_limit_num, a_condition_func);
+    if (next != a_container.end())
+        a_start = *next;
+}
+
+template <typename T>
+void GetLoopSetData(std::set<T>& a_container, T& a_start, std::vector<T>& a_out_vec,
+                    unsigned int a_limit_num, bool (*a_condition_func)(const T&))
+{
+    GetLoopSetData<T>(a_container, a_start, a_out_vec, a_limit_num,
+                      std::function<bool(const T&)>(a_condition_func));
+}
+
+// 每次覆盖输出列表。起始下标越界时从 0 开始，返回下一次读取的下标。
+template <typename T>
+void GetLoopVectorData(std::vector<T>& a_container, unsigned int& a_start_subscript,
+                       std::vector<T>& a_out_vec, unsigned int a_limit_num,
+                       bool (*a_condition_func)(const T&))
+{
+    if (a_container.empty() || a_limit_num == 0)
+    {
+        a_out_vec.clear();
         return;
     }
-    typename std::set<T>::iterator itor = a_containor.begin();
-    itor = a_containor.find(a_start);
-    if (itor == a_containor.end())
-    {
-        itor = a_containor.begin();
-    }
-    while (1)
-    {
-        if (a_condition_func && a_condition_func(*itor))
-        {
-            ++itor;
-            if (itor == a_containor.end())
-            {
-                itor = a_containor.begin();
-                if (a_out_vec.size() > 0)
-                {
-                    if (a_out_vec[0] == *itor)
-                    {
-                        a_start = *itor;
-                        break;
-                    }
-                    else
-                        continue;
-                }
-                else
-                {
-                    break; //////一个都没有
-                }
-            }
-            continue;
-        }
-        if (a_out_vec.size() > 0 && a_out_vec[0] == *itor)
-        {
-            a_start = *itor;
-            break;
-        }
-        a_out_vec.push_back(*itor);
-        if (a_out_vec.size() >= a_limit_num)
-        {
-            ++itor;
-            if (itor == a_containor.end())
-                itor = a_containor.begin();
-            a_start = *itor;
-            break;
-        }
-        ++itor;
-        if (itor == a_containor.end())
-            itor = a_containor.begin();
-        if (a_out_vec.size() > 0 && a_out_vec[0] == *itor)
-        {
-            a_start = *itor;
-            break;
-        }
-    }
-}
 
-template <typename T> //////////////T 只支持简单类型，不支持组合类型
-void GetLoopSetData(std::set<T> &a_containor, T& a_start, std::vector<T> &a_out_vec, const unsigned int a_limit_num, std::function<bool(const T&)> a_condition_func)
-{
-    if (a_containor.size() <= 0)
-    {
-        return;
-    }
-    typename std::set<T>::iterator itor = a_containor.begin();
-    itor = a_containor.find(a_start);
-    if (itor == a_containor.end())
-    {
-        itor = a_containor.begin();
-    }
-    while (1)
-    {
-        if (a_condition_func && a_condition_func(*itor))
-        {
-            ++itor;
-            if (itor == a_containor.end())
-            {
-                itor = a_containor.begin();
-                if (a_out_vec.size() > 0)
-                {
-                    if (a_out_vec[0] == *itor)
-                    {
-                        a_start = *itor;
-                        break;
-                    }
-                    else
-                        continue;
-                }
-                else
-                {
-                    break; //////一个都没有
-                }
-            }
-            continue;
-        }
-        if (a_out_vec.size() > 0 && a_out_vec[0] == *itor)
-        {
-            a_start = *itor;
-            break;
-        }
-        a_out_vec.push_back(*itor);
-        if (a_out_vec.size() >= a_limit_num)
-        {
-            ++itor;
-            if (itor == a_containor.end())
-                itor = a_containor.begin();
-            a_start = *itor;
-            break;
-        }
-        ++itor;
-        if (itor == a_containor.end())
-            itor = a_containor.begin();
-        if (a_out_vec.size() > 0 && a_out_vec[0] == *itor)
-        {
-            a_start = *itor;
-            break;
-        }
-    }
-}
+    // 输入和输出共用一个数组时，读完后再替换原数据。
+    std::vector<T> temporary;
+    auto& output = (&a_container == &a_out_vec) ? temporary : a_out_vec;
+    output.clear();
 
-/*
-a_container   [in] 数据容器
-a_start       [in out] 传入开始位置，传出下一次开始位置
-a_out_vec     [out]  输出列表
-a_limit_num   [in]   列表数量限制
-*/
-template <typename T> //////////////T 只支持简单类型，不支持组合类型
-void GetLoopVectorData(std::vector<T> &a_containor, unsigned int &a_start_subscript, std::vector<T> &a_out_vec, const unsigned int a_limit_num, bool (*a_condition_func)(const T &))
-{
-    if (a_containor.size() <= 0)
-    {
-        return;
-    }
-    unsigned int cur_subpt = a_start_subscript;
-    if (cur_subpt >= a_containor.size())
-        cur_subpt = 0;
-    while (1)
-    {
-        if (a_condition_func && a_condition_func(a_containor[cur_subpt]))
-        {
-            ++cur_subpt;
-            if (cur_subpt >= a_containor.size())
-            {
-                cur_subpt = 0;
-                if (a_out_vec.size() > 0)
-                {
-                    if (a_out_vec[0] == a_containor[cur_subpt])
-                    {
-                        a_start_subscript = cur_subpt;
-                        break;
-                    }
-                    else
-                        continue;
-                }
-                else
-                {
-                    break; //////一个都没有
-                }
-            }
-            continue;
-        }
-        if (a_out_vec.size() > 0 && a_out_vec[0] == a_containor[cur_subpt])
-        {
-            a_start_subscript = cur_subpt;
-            break;
-        }
-        a_out_vec.push_back(a_containor[cur_subpt]);
-        if (a_out_vec.size() >= a_limit_num)
-        {
-            ++cur_subpt;
-            if (cur_subpt >= a_containor.size())
-                cur_subpt = 0;
-            a_start_subscript = cur_subpt;
-            break;
-        }
-        ++cur_subpt;
-        if (cur_subpt >= a_containor.size())
-            cur_subpt = 0;
-        if (a_out_vec.size() > 0 && a_out_vec[0] == a_containor[cur_subpt])
-        {
-            a_start_subscript = cur_subpt;
-            break;
-        }
-    }
+    const auto index = a_start_subscript < a_container.size() ? a_start_subscript : 0;
+    const auto start = a_container.cbegin() + index;
+    const auto next = detail::ReadLoop(a_container, start, output, a_limit_num, a_condition_func);
+    if (next != a_container.cend())
+        a_start_subscript = static_cast<unsigned int>(next - a_container.cbegin());
+    if (&a_container == &a_out_vec)
+        a_out_vec.swap(temporary);
 }
 
 }
 
-#endif /////循环从列表读数据
+#endif
