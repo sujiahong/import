@@ -30,6 +30,37 @@ public:
 
 int TestClass::destruct_count = 0;
 
+void test_ref_counted() {
+    class Item final : public RefCounted {
+    public:
+        explicit Item(int& destroyed) : destroyed_(destroyed) {}
+
+    private:
+        ~Item() override { ++destroyed_; }
+        int& destroyed_;
+    };
+
+    int destroyed = 0;
+    Item* raw = new Item(destroyed);
+    try {
+        raw->Release();
+        assert(false && "Release without a reference must fail");
+    } catch (const std::logic_error&) {
+        assert(raw->GetRefCount() == 0);
+    }
+
+    raw->AddRef();
+    {
+        IntrusivePtr<Item> ptr(raw);
+        assert(ptr.use_count() == 2);
+        raw->Release();
+        ptr = ptr.get();
+        assert(ptr.use_count() == 1);
+        assert(destroyed == 0);
+    }
+    assert(destroyed == 1);
+}
+
 // 派生类，用于测试类型转换
 class DerivedClass : public TestClass {
 public:
@@ -317,6 +348,7 @@ int main() {
     std::cout << "    侵入式智能指针接口测试开始" << std::endl;
     std::cout << "======================================" << std::endl;
     
+    test_ref_counted();
     test_basic_functionality();
     test_move_semantics();
     test_comparison_operators();

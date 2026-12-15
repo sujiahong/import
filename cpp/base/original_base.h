@@ -1,8 +1,12 @@
 #ifndef _ORIGINAL_BASE_H_
 #define _ORIGINAL_BASE_H_
 
-#include <pthread.h>
 #include <assert.h>
+#include <atomic>
+#include <climits>
+#include <cstdlib>
+#include <mutex>
+#include <stdexcept>
 /////////////////linux错误码/////////////////////
 // #define EPERM 1 /* Operation not permitted */
 // #define ENOENT 2 /* No such file or directory */
@@ -146,18 +150,24 @@ public:
     Interface(const Interface&) = delete;
     Interface& operator=(const Interface&) = delete;
 };
-/// @brief 不可移动，可拷贝基类
+
+// 在目标类中使用，保留拷贝并禁止从非 const 右值构造或赋值。
+// 如需默认构造，请在类中另行声明。
+#define SU_COPYABLE_NONMOVABLE(Type)                 \
+    Type(const Type&) = default;                     \
+    Type& operator=(const Type&) = default;          \
+    Type(Type&&) = delete;                           \
+    Type& operator=(Type&&) = delete
+
+// 只继承此基类时，派生类仍可能把右值交给拷贝构造或拷贝赋值。
+// 需要编译期拒绝移动时，在派生类中直接使用 SU_COPYABLE_NONMOVABLE。
 class Nonmovable
 {
 protected:
     Nonmovable() = default;
     ~Nonmovable() = default;
 
-    Nonmovable(Nonmovable&&) = delete;
-    Nonmovable& operator=(Nonmovable&&) = delete;
-    Nonmovable(const Nonmovable&) = default;
-    Nonmovable& operator=(const Nonmovable&) = default;
-
+    SU_COPYABLE_NONMOVABLE(Nonmovable);
 };
 
 ////继承，实现类不可拷贝，可移动基类
@@ -181,84 +191,138 @@ protected:
     ~Copyable(){};
 };
 
-/////继承
+// 派生类需将构造和析构设为私有，并声明 friend class su::OnlyOneInstance<派生类名>。
 template<typename T>
 class OnlyOneInstance
 {
 public:
     static T& Instance()
     {
-        static T instance;////////在 C++ 11 之后，被 static修饰的函数内部变量可以保证是线程安全的
+        // C++11 保证首次初始化的线程安全，实例的读写同步由 T 负责。
+        static T instance;
         return instance;
     }
-private:
-    OnlyOneInstance(OnlyOneInstance<T>&&);
-    OnlyOneInstance(const OnlyOneInstance<T>&);
-    const OnlyOneInstance<T>& operator= (const OnlyOneInstance<T>&);
+
+    OnlyOneInstance(const OnlyOneInstance&) = delete;
+    OnlyOneInstance& operator=(const OnlyOneInstance&) = delete;
+    OnlyOneInstance(OnlyOneInstance&&) = delete;
+    OnlyOneInstance& operator=(OnlyOneInstance&&) = delete;
+
 protected:
-    OnlyOneInstance(){}
-    virtual ~OnlyOneInstance(){}
+    OnlyOneInstance() = default;
+    virtual ~OnlyOneInstance() = default;
 };
-/////继承
-/////单例类
+
+// 堆上创建的单例。派生类将构造和析构设为私有，并声明 Singleton<T> 为友元。
 template<typename T>
-class Singleton :public Noncopyable
+class Singleton : public Noncopyable
 {
 public:
     static T& Instance()
     {
-        pthread_once(&m_ponce_, &Singleton::init);
+        // 初始化抛出异常时，后续调用可以重试。
+        static std::once_flag once;
+        std::call_once(once, &Singleton::init);
+        if (!m_value_)
+            throw std::logic_error("Singleton accessed after destruction");
         return *m_value_;
     }
+
+    Singleton(const Singleton&) = delete;
+    Singleton& operator=(const Singleton&) = delete;
+    Singleton(Singleton&&) = delete;
+    Singleton& operator=(Singleton&&) = delete;
+
+protected:
+    Singleton() = default;
+    ~Singleton() = default;
+
 private:
     static void init()
     {
-        m_value_ = new T();
+        T* instance = new T();
+        if (std::atexit(&Singleton::destroy) != 0)
+        {
+            delete instance;
+            throw std::runtime_error("Failed to register singleton cleanup");
+        }
+        m_value_ = instance;
     }
+
     static void destroy()
     {
-        typedef char T_must_be_complete_type[sizeof(T) == 0 ? -1:1];
-        T_must_be_complete_type dummy; (void) dummy;
-
-        delete m_value_;
-        m_value_ = NULL;
+        T* instance = m_value_;
+        m_value_ = nullptr;
+        delete instance;
     }
-private:
-    static pthread_once_t m_ponce_;
+
     static T* m_value_;
 };
 
 template<typename T>
-pthread_once_t Singleton<T>::m_ponce_ = PTHREAD_ONCE_INIT;
-
-template<typename T>
-T* Singleton<T>::m_value_ = 0;
+T* Singleton<T>::m_value_ = nullptr;
 
 
-/// @brief 引用计数基类
-class RefCounted: public Noncopyable
+// 侵入式引用计数。堆对象初始计数为 0，交给 IntrusivePtr 时自动加 1。
+// 手动使用时，每个持有者都要配对调用 AddRef 和 Release。
+class RefCounted : public Noncopyable
 {
-private:
-    int ref_count_ = 0;////引用计数
 public:
     void AddRef()
     {
-        __sync_add_and_fetch(&ref_count_, 1);
+        add_ref();
     }
+
     void Release()
     {
-        if (__sync_sub_and_fetch(&ref_count_, 1) == 0)
-        {
-            delete this;
-        }
+        reduce_ref();
     }
+
     int GetRefCount() const
     {
-        return __atomic_load_n(&ref_count_, __ATOMIC_ACQUIRE);
+        return ref_count_.load(std::memory_order_acquire);
     }
+
+    // 兼容 IntrusivePtr 和 BaseRef 的接口，返回本次操作后的计数。
+    int add_ref()
+    {
+        int count = ref_count_.load(std::memory_order_relaxed);
+        do
+        {
+            if (count == INT_MAX)
+                throw std::overflow_error("Reference count overflow");
+        } while (!ref_count_.compare_exchange_weak(count, count + 1, std::memory_order_relaxed));
+        return count + 1;
+    }
+
+    int reduce_ref()
+    {
+        int count = ref_count_.load(std::memory_order_relaxed);
+        do
+        {
+            if (count == 0)
+                throw std::logic_error("Release requires an owned reference");
+        } while (!ref_count_.compare_exchange_weak(count, count - 1,
+                                                  std::memory_order_acq_rel,
+                                                  std::memory_order_relaxed));
+
+        // 只有成功将计数从 1 改为 0 的线程负责销毁对象。
+        if (count == 1)
+            delete this;
+        return count - 1;
+    }
+
+    int get_ref_count() const
+    {
+        return GetRefCount();
+    }
+
 protected:
     RefCounted() = default;
     virtual ~RefCounted() = default;
+
+private:
+    std::atomic<int> ref_count_{0};
 };
 
 }

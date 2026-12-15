@@ -1,3 +1,8 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include <cassert>
+#include <initializer_list>
 #include <iostream>
 #include "data_structure/list_head.h"
 
@@ -24,12 +29,19 @@ void test_single_list() {
     // 测试 pop 操作
     std::cout << "测试 pop 操作" << std::endl;
     _single_list_link* popped = slh_pop(&root);
+    assert(popped == &node3 && popped->next_ptr == nullptr);
+    assert(root.next_ptr == &node2 && node2.next_ptr == &node1);
     std::cout << "弹出节点: " << popped << std::endl;
     popped = slh_pop(&root);
+    assert(popped == &node2 && popped->next_ptr == nullptr);
+    assert(root.next_ptr == &node1);
     std::cout << "弹出节点: " << popped << std::endl;
     popped = slh_pop(&root);
+    assert(popped == &node1 && popped->next_ptr == nullptr);
+    assert(root.next_ptr == nullptr);
     std::cout << "弹出节点: " << popped << std::endl;
     popped = slh_pop(&root); // 测试空链表情况
+    assert(popped == nullptr && root.next_ptr == nullptr);
     std::cout << "弹出空链表: " << popped << std::endl;
     
     std::cout << "单链表测试完成" << std::endl;
@@ -126,16 +138,80 @@ void test_double_list() {
     // dlh_left_pop(nullptr); // 可能崩溃
     // dlh_right_pop(nullptr); // 可能崩溃
     // dlh_is_empty(nullptr); // 可能崩溃
-    // dlh_is_correlation(nullptr, &node1); // 可能崩溃
     // dlh_remove(nullptr, &node1); // 可能崩溃
     
     std::cout << "双链表测试完成" << std::endl;
     std::cout << std::endl;
 }
 
+static void test_node_membership() {
+    _double_list_link root = {}, other = {};
+    _double_list_link first = {}, middle = {}, last = {}, foreign = {};
+    const _double_list_link* read_only_root = &root;
+    assert(dlh_is_empty(read_only_root));
+    assert(!dlh_is_correlation(nullptr, &first));
+    assert(!dlh_is_correlation(&root, nullptr));
+    assert(!dlh_is_correlation(&root, &first));
+
+    dlh_right_push(&root, &first);
+    assert(!dlh_is_empty(read_only_root));
+    assert(dlh_is_correlation(&root, &first));
+    assert(!dlh_is_correlation(&root, &root));
+    dlh_right_push(&root, &middle);
+    dlh_right_push(&root, &last);
+    dlh_right_push(&other, &foreign);
+
+    // 即使节点有前驱或后继，也不能据此判定它属于另一条链表。
+    for (const auto* node : {&first, &middle, &last}) {
+        assert(dlh_is_correlation(&root, node));
+        assert(!dlh_is_correlation(&other, node));
+
+        // 副本的前后指针与原节点相同，但它自身没有挂入链表。
+        const _double_list_link copy = *node;
+        assert(!dlh_is_correlation(&root, &copy));
+    }
+
+    dlh_remove(&root, &middle);
+    assert(!dlh_is_correlation(&root, &middle));
+    dlh_left_push(&other, &middle);
+    assert(dlh_is_correlation(&other, &middle));
+    assert(!dlh_is_correlation(&root, &middle));
+}
+
+static void test_init_head_once() {
+    _double_list_link marker = {};
+    _double_list_link nodes[] = {{&marker, &marker}, {&marker, &marker}};
+    int i = 0;
+    INIT_HEAD(&nodes[i++]);
+    assert(i == 1);
+    assert(dlh_is_empty(&nodes[0]));
+    assert(nodes[1].prev_ptr == &marker && nodes[1].next_ptr == &marker);
+}
+
+static void test_repeated_remove() {
+    _double_list_link root = {}, a = {}, b = {};
+    dlh_right_push(&root, &a);
+    dlh_right_push(&root, &b);
+
+    // 重复删除 A 后，B 仍是链表中唯一的节点。
+    dlh_remove(&root, &a);
+    dlh_remove(&root, &a);
+    assert(root.prev_ptr == &b && root.next_ptr == &b);
+    assert(!b.prev_ptr && !b.next_ptr);
+
+    // 唯一的节点仍能正常删除，重复删除后链表保持为空。
+    dlh_remove(&root, &b);
+    assert(dlh_is_empty(&root));
+    dlh_remove(&root, &b);
+    assert(dlh_is_empty(&root));
+}
+
 int main() {
     test_single_list();
     test_double_list();
+    test_node_membership();
+    test_init_head_once();
+    test_repeated_remove();
     std::cout << "所有测试完成" << std::endl;
     return 0;
 }

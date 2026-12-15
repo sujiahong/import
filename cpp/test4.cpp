@@ -1,4 +1,5 @@
-//#include "./base/original_base.h"
+#include "./base/original_base.h"
+#include <cassert>
 #include <set>
 #include <vector>
 #include <iostream>
@@ -6,18 +7,29 @@
 #include "./toolbox/util.hpp"
 #include "./toolbox/string_function.hpp"
 
-// class TestSig:public su::OnlyOneInstance<TestSig>
-// {
-// public:
-//     TestSig(){}
-//     ~TestSig(){}
-// };
+class TestSig final : public su::OnlyOneInstance<TestSig>
+{
+    friend class su::OnlyOneInstance<TestSig>;
+
+private:
+    TestSig() = default;
+    ~TestSig() override = default;
+};
+
+class TestSingleton final : public su::Singleton<TestSingleton>
+{
+    friend class su::Singleton<TestSingleton>;
+
+private:
+    TestSingleton() = default;
+    ~TestSingleton() = default;
+};
 
 int main(int argc, char** argv)
 {
-    // TestSig& t = TestSig::Instance();
-    // TestSig t1 = t;
-    // TestSig t2(t);
+    assert(&TestSig::Instance() == &TestSig::Instance());
+    assert(&TestSingleton::Instance() == &TestSingleton::Instance());
+
     std::set<int> s;
     s.insert(4);
     s.insert(5);

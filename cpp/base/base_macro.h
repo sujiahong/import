@@ -8,7 +8,9 @@
 #endif
 
 #ifndef containerof_new
-#define containerof_new(ptr, type, memb) ((type*) ((char*)((const typeof(((type*)0) -> memb)*)(ptr)) - offsetof(type,memb))) /////返回结构体类型的指针
+// 由标准布局类型的成员地址取回对象地址。decltype 可在标准 C++11 下使用。
+#define containerof_new(ptr, type, memb) \
+    ((type*)((char*)((const decltype(((type*)0)->memb)*)(ptr)) - offsetof(type, memb)))
 #endif
 
 namespace su

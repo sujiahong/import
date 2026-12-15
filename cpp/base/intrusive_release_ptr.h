@@ -5,39 +5,21 @@
 
 #include <cstddef>
 #include <utility>
+#include "original_base.h"
 
 ///跨线程传递时，才允许值传递 shared_ptr（因为要延长生命周期）。
 //同一线程内的函数调用，一律传递 const shared_ptr<T>& 或裸指针 T*。
 
 namespace su {
-class BaseRef
+class BaseRef : public RefCounted
 {
-private:
-    int refence_count_ = 0;////引用计数
 public:
-    inline BaseRef(): refence_count_(0)
-    {}
+    BaseRef() = default;
+    ~BaseRef() override = default;
 
-    virtual ~BaseRef()
-    {}
-    inline int add_ref()
-    {
-        return __sync_add_and_fetch(&refence_count_, 1);
-    }
-    inline int reduce_ref()
-    {
-        int ret = __sync_sub_and_fetch(&refence_count_, 1);
-        if (ret != 0)
-            return ret;
-        delete this; //////析构自己
-        return 0;
-    }
-    
-    // 获取引用计数
-    inline int get_ref_count() const
-    {
-        return refence_count_;
-    }
+    // 保留旧类的拷贝能力。新对象从 0 开始，赋值保留目标对象自己的计数。
+    BaseRef(const BaseRef&) : RefCounted() {}
+    BaseRef& operator=(const BaseRef&) { return *this; }
 };
 
 /// @brief 侵入式智能指针   管理原始指针 
@@ -91,38 +73,21 @@ public:
     // 从派生类指针移动构造基类智能指针
     template <typename Q>
     inline IntrusivePtr(IntrusivePtr<Q>&& right) noexcept
+        : ptr_(dynamic_cast<ElementType*>(right.get()))
     {
-        ElementType* temp = dynamic_cast<ElementType*>(right.get());
-        if (temp)
-        {
-            ptr_ = temp;
+        if (ptr_)
             right.release();
-        }
     }
+
+    // 先取得新引用，再由临时指针释放旧引用，兼容自赋值和指向同一对象的裸指针。
     inline IntrusivePtr& operator=(const IntrusivePtr& right)
     {
-        if (ptr_)
-        {
-            ptr_->reduce_ref();
-        }
-        ptr_ = right.ptr_;
-        if (ptr_)
-        {
-            ptr_->add_ref();
-        }
+        IntrusivePtr(right).swap(*this);
         return *this;
     }
     inline IntrusivePtr& operator= (ElementType* tmp_ptr)
     {
-        if (ptr_)
-        {
-            ptr_->reduce_ref();
-        }
-        ptr_ = tmp_ptr;
-        if (ptr_)
-        {
-            ptr_->add_ref();
-        }
+        IntrusivePtr(tmp_ptr).swap(*this);
         return *this;
     }
     
@@ -130,15 +95,7 @@ public:
     template <typename Q>
     inline IntrusivePtr& operator=(const IntrusivePtr<Q>& right)
     {
-        if (ptr_)
-        {
-            ptr_->reduce_ref();
-        }
-        ptr_ = dynamic_cast<ElementType*>(right.get());
-        if (ptr_)
-        {
-            ptr_->add_ref();
-        }
+        IntrusivePtr(right).swap(*this);
         return *this;
     }
     
@@ -146,16 +103,7 @@ public:
     template <typename Q>
     inline IntrusivePtr& operator=(IntrusivePtr<Q>&& right) noexcept
     {
-        if (ptr_)
-        {
-            ptr_->reduce_ref();
-        }
-        ElementType* temp = dynamic_cast<ElementType*>(right.get());
-        if (temp)
-        {
-            ptr_ = temp;
-            right.release();
-        }
+        IntrusivePtr(std::move(right)).swap(*this);
         return *this;
     }
     
@@ -169,15 +117,7 @@ public:
     // 移动赋值运算符
     inline IntrusivePtr& operator=(IntrusivePtr&& right) noexcept
     {
-        if (this != &right)
-        {
-            if (ptr_)
-            {
-                ptr_->reduce_ref();
-            }
-            ptr_ = right.ptr_;
-            right.ptr_ = NULL;
-        }
+        IntrusivePtr(std::move(right)).swap(*this);
         return *this;
     }
     template <typename Q>

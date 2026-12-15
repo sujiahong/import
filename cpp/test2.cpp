@@ -1,5 +1,6 @@
 
 //#include "./toolbox/parallel.hpp"
+#include <cassert>
 #include <set>
 #include <vector>
 #include <iostream>
@@ -10,7 +11,7 @@
 #include "./toolbox/file_function.hpp"
 #include <sys/mman.h>
 #include "./data_structure/bytes.h"
-#include "./algorithm/hash.h"
+#include "./algorithm/hash_value.h"
 
 int num = 0;
 
@@ -60,13 +61,28 @@ int main(int argc, char** argv)
     std::cout <<" dateYMStr="<<dateYMStr<<" dateYMDStr="<<dateYMDStr<<std::endl;
     std::string str("320384");
     su::Bytes b1(20), b2("3433", 4), b3(str), b4("3934wj");
+    assert(b1.GetLen() == 20);
+    for (std::size_t i = 0; i <= b1.GetLen(); ++i)
+        assert(b1.GetData()[i] == '\0');
+
     b1 = b2;
+    assert(b1 == b2 && b1.GetData() != b2.GetData());
+    assert(!(b3 == b4));
     std::cout <<" b1="<<b1.GetData()<<" b1len="<<b1.GetLen()
             <<" b2="<<b2.GetData()<<" b2len="<<b2.GetLen()
             <<" b3="<<b3.GetData()<<" b3len="<<b3.GetLen()
             <<" b4="<<b4.GetData()<<" b4len="<<b4.GetLen()
-            <<" b3==b4 "<<(b3 == b3)
+            <<" b3==b4 "<<(b3 == b4)
             << std::endl;
+
+    su::Bytes bytes("abcdef");
+    bytes = bytes.GetData() + 1;
+    assert(bytes == "bcdef");
+    bytes = std::string("a\0b", 3);
+    assert(bytes == su::Bytes("a\0b", 3));
+    assert(!(bytes == su::Bytes("a\0c", 3)));
+    bytes = nullptr;
+    assert(bytes == su::Bytes(0) && bytes.GetData()[0] == '\0');
 
     uint32_t h1 = su::djb2_hash("394");
     uint32_t h2 = su::fnv1a_hash("394");
