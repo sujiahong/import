@@ -1,34 +1,31 @@
-#include "./multi_thread/thread_pool.hpp"
-#include "./toolbox/parallel.hpp"
-#include <unistd.h>
+#include "multi_thread/std_thread_pool.hpp"
 #include <iostream>
+#include <memory>
 
-
-class CT: public su::TaskBase
+class PrintTask : public su::TaskBase
 {
 public:
-    void RunOnce(unsigned int a_thread_id)
+    void RunOnce(unsigned int thread_id) override
     {
-        std::cout<<" info: run once tid="<<pthread_self()<<" a_thread_id="<<a_thread_id<<std::endl;
+        std::cout << "执行 PrintTask 的线程编号为 " << thread_id << std::endl;
     }
 };
 
-int main(int argc, char** argv)
+int main()
 {
-    CT* ct = new CT();
-    su::ThreadPool pool;
-    pool.Start();
-    pool.PushTask(ct);
-    unsigned int n = pool.GetTaskNum();
-    std::cout<<" info: GetTaskNum n="<<n<<std::endl;
-    sleep(1);
-    n = pool.GetTaskNum();
-    std::cout<<" info: GetTaskNum n="<<n<<std::endl;
-    sleep(2);
-    // while (1)
-    // {
-    //     pool.PushTask(5);
-    //     //sleep(1);
-    // }
+    // 创建 4 个工作线程，最多允许 100 个任务排队。
+    su::StdThreadPool pool(4, 100);
+    std::unique_ptr<PrintTask> task(new PrintTask);
+    if (!pool.PushTask(task.get()))
+        return 1;
+    task.release(); // 提交成功后，由线程池按 ClearStat 的约定释放任务。
+
+    // Lambda 可以通过捕获线程池获取自己的工作线程编号。
+    auto worker = pool.Submit([&pool] { return pool.GetCurrentThreadId(); });
+    auto sum = pool.Submit([](int a, int b) { return a + b; }, 10, 20);
+    pool.WaitIdle();
+    std::cout << "执行 Lambda 的线程编号为 " << worker.get() << std::endl;
+    std::cout << "求和结果为 " << sum.get() << std::endl;
+    std::cout << "成功执行 " << pool.GetCompletedTaskNum() << " 个任务" << std::endl;
     return 0;
 }

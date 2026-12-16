@@ -2,8 +2,9 @@
 #define _PARALLEL_HPP_
 
 #include <functional>
+#include <memory>
 #include <pthread.h>
-#include "../multi_thread/thread_pool.hpp"
+#include "../multi_thread/std_thread_pool.hpp"
 #include <tuple>
 
 /*
@@ -122,7 +123,7 @@ public:
 class CommonMultiWorks
 {
 private:
-    su::ThreadPool td_pool_;
+    su::StdThreadPool td_pool_;
 public:
     CommonMultiWorks(unsigned int a_num):td_pool_(a_num)
     {
@@ -133,16 +134,21 @@ public:
 
     // template<typename... Args>
     //void RunTask(std::function<void(const std::tuple<Args...>&)> func, Args... args);
-    inline void RunTask(std::function<void()> func)
+    // 队列已满时向调用方返回 false，未入队的任务自动释放。
+    inline bool RunTask(std::function<void()> func)
     {
-        td_pool_.PushTask(new CommonTaskWithoutParm(func));
+        std::unique_ptr<CommonTaskWithoutParm> task(new CommonTaskWithoutParm(std::move(func)));
+        if (!td_pool_.PushTask(task.get()))
+            return false;
+        task.release();
+        return true;
     }
 };
 static CommonMultiWorks* g_multi_works = new CommonMultiWorks(4);
 /////////线程池异步执行
-static void AsyncExecute(std::function<void()> a_func)//////对外接口
+static bool AsyncExecute(std::function<void()> a_func)//////对外接口
 {
-    g_multi_works->RunTask(a_func);
+    return g_multi_works->RunTask(std::move(a_func));
 }
 
 }
